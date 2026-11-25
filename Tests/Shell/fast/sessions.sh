@@ -499,3 +499,42 @@ test_status_counts_sessions_and_gives_the_kept_figures() {
     assert_status 0 || return 1
     assert_out_contains "Sessions: 1 kept (1 active), not measured (agent-vm session usage)" || return 1
 }
+
+# Several ids in one discard: all are checked first, so one unknown id discards nothing.
+test_discard_takes_several_ids() {
+    local _project="$SCRATCH/project"
+    make_project "$_project"
+    start_session "$_project" || return 1
+    local _first="$SESSION"
+    run_avm session end "$_first"
+    assert_status 0 || return 1
+    start_session "$_project" || return 1
+    local _second="$SESSION"
+    run_avm session end "$_second"
+    assert_status 0 || return 1
+
+    run_avm session discard "$_first" 20990101-000000-abcd
+    assert_status 1 || return 1
+    run_avm session list --json
+    assert_json 0.state ended || return 1
+    assert_json 1.state ended || return 1
+
+    run_avm session discard "$_first" "$_second" "$_first" --json
+    assert_status 0 || return 1
+    assert_json 0.id "$_first" || return 1
+    assert_json 0.state discarded || return 1
+    assert_json 1.id "$_second" || return 1
+    assert_json 2 "" || return 1
+
+    run_avm session discard "$_first" "$_second"
+    assert_status 1 || return 1
+    assert_err_contains "$_first" || return 1
+
+    # One id given twice is one id: the single session's object, not an array.
+    start_session "$_project" || return 1
+    local _third="$SESSION"
+    run_avm session discard "$_third" "$_third" --json
+    assert_status 0 || return 1
+    assert_json id "$_third" || return 1
+    assert_json state discarded || return 1
+}

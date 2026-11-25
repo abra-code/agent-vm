@@ -379,24 +379,31 @@ struct SessionCommand: ParsableCommand {
 
     struct Discard: ParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Delete a session's snapshot and replaced tree. Undo is no longer possible.",
+            abstract: "Delete sessions' snapshots and replaced trees. Undo is no longer possible.",
             discussion: """
+                Several ids discard those sessions in one call: every id is checked first (it must \
+                name a session that is not discarded yet), and if one is refused nothing is \
+                discarded. One id prints that session (an object with --json); several print each \
+                one discarded (an array with --json); an id given twice counts once.
+
                 --older-than DAYS discards every ended or undone session that ended at least that \
                 many days ago (fractions allowed; 0 means all of them). Active sessions are never \
                 discarded by age.
+
+                `session usage` says what discarding frees; a discard keeps its figures right.
                 """)
 
-        @Argument(help: "The session id.")
-        var id: String?
+        @Argument(help: "The session ids.")
+        var ids: [String] = []
 
-        @Option(name: .customLong("older-than"), help: ArgumentHelp("Discard every ended or undone session this old or older, instead of one.", valueName: "days"))
+        @Option(name: .customLong("older-than"), help: ArgumentHelp("Discard every ended or undone session this old or older, instead of the ids given.", valueName: "days"))
         var olderThan: Double?
 
         @OptionGroup var options: StoreOptions
 
         func validate() throws {
-            guard (id == nil) != (olderThan == nil) else {
-                throw ValidationError("give either a session id or --older-than DAYS")
+            guard ids.isEmpty != (olderThan == nil) else {
+                throw ValidationError("give either session ids or --older-than DAYS")
             }
             if let olderThan, !(olderThan.isFinite && olderThan >= 0) {
                 throw ValidationError("--older-than takes a number of days, 0 or more")
@@ -404,16 +411,58 @@ struct SessionCommand: ParsableCommand {
         }
 
         func run() throws {
-            guard let olderThan else {
-                let session = try options.store.discard(id: id!)
+            // An id given twice counts once, also for the shape of the output.
+            var unique: [String] = []
+            for id in ids where !unique.contains(id) {
+                unique.append(id)
+            }
+            if let olderThan {
+                try discardOld(olderThan)
+            } else if unique.count == 1 {
+                let session = try options.store.discard(id: unique[0])
                 if options.json {
                     try Output.json(SessionOutput(session))
                     return
                 }
                 print("Discarded session \(session.id): snapshot deleted; the record remains in `agent-vm session list`.")
-                return
+            } else {
+                try discardSeveral(unique)
             }
-            let outcome = try options.store.discard(olderThan: olderThan * 86400)
+        }
+
+        /// Every id checked before any is discarded, so a mistyped or already discarded one
+        /// leaves all the others as they were. One that fails while being discarded does not
+        /// stop the others; each failure is named.
+        private func discardSeveral(_ unique: [String]) throws {
+            for id in unique {
+                let session = try options.store.session(id: id)
+                guard session.record.state != .discarded else {
+                    throw AgentVMError.wrongSessionState(id: id, state: session.record.state.rawValue, operation: "discard")
+                }
+            }
+            var discarded: [Session] = []
+            var failures: [String] = []
+            for id in unique {
+                do {
+                    discarded.append(try options.store.discard(id: id))
+                } catch {
+                    failures.append("\(id): \(error)")
+                }
+            }
+            if options.json {
+                try Output.json(discarded.map { SessionOutput($0) })
+            } else {
+                for session in discarded {
+                    print("Discarded session \(session.id) (\(Printable.line(session.record.project)))")
+                }
+            }
+            if !failures.isEmpty {
+                throw AgentVMError.sessionsNotDiscarded(failures)
+            }
+        }
+
+        private func discardOld(_ days: Double) throws {
+            let outcome = try options.store.discard(olderThan: days * 86400)
             for problem in outcome.unreadable {
                 Stderr.write("warning: \(problem)\n")
             }
@@ -423,7 +472,7 @@ struct SessionCommand: ParsableCommand {
                 print("No ended or undone sessions that old.")
             } else {
                 for session in outcome.discarded {
-                    print("Discarded session \(session.id) (\(session.record.project))")
+                    print("Discarded session \(session.id) (\(Printable.line(session.record.project)))")
                 }
             }
             if !outcome.failures.isEmpty {
