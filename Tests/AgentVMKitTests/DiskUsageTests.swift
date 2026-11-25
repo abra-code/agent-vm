@@ -98,4 +98,57 @@ import Testing
         #expect(DiskUsage.addedBytes(URL(fileURLWithPath: unrelated), over: URL(fileURLWithPath: base)) == Int64(2 * Self.megabyte))
         #expect(DiskUsage.addedBytes(URL(fileURLWithPath: scratch.path("missing")), over: URL(fileURLWithPath: base)) == nil)
     }
+
+    // MARK: - Against the clone family
+
+    /// An image, two boxes cloned from it, then the image rewrites part of its disk (an update):
+    /// the old blocks are the two boxes' together. Measured against the whole family, neither
+    /// box frees them alone; against the image only, each would seem to.
+    private func family(_ scratch: Scratch) throws -> (image: URL, first: URL, second: URL) {
+        let image = scratch.project.appendingPathComponent("image")
+        let first = scratch.project.appendingPathComponent("first")
+        let second = scratch.project.appendingPathComponent("second")
+        for folder in [image, first, second] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        try write(image.appendingPathComponent("Disk.img").path, count: Self.megabyte)
+        try BoxStore.cloneFile(image.appendingPathComponent("Disk.img"), to: first.appendingPathComponent("Disk.img"))
+        try BoxStore.cloneFile(image.appendingPathComponent("Disk.img"), to: second.appendingPathComponent("Disk.img"))
+        try write(image.appendingPathComponent("Disk.img").path, count: Self.megabyte / 4, at: UInt64(Self.megabyte / 2))
+        return (image, first, second)
+    }
+
+    @Test func blocksTwoBoxesHoldAreNeitherBoxsOwn() throws {
+        let scratch = try Scratch()
+        let (image, first, second) = try family(scratch)
+        #expect(DiskUsage.of(first, sharingWith: [image, second]).unsharedBytes == 0)
+        #expect(DiskUsage.of(first, sharingWith: [image]).unsharedBytes == Int64(Self.megabyte / 4))
+        // What the image wrote is its own.
+        #expect(DiskUsage.of(image, sharingWith: [first, second]).unsharedBytes == Int64(Self.megabyte / 4))
+    }
+
+    @Test func whatABoxWroteIsItsOwn() throws {
+        let scratch = try Scratch()
+        let (image, first, second) = try family(scratch)
+        try write(first.appendingPathComponent("Disk.img").path, count: Self.megabyte / 8)
+        let usage = DiskUsage.of(first, sharingWith: [image, second])
+        #expect(usage.unsharedBytes == Int64(Self.megabyte / 8))
+        #expect(usage.bytes >= Int64(Self.megabyte))
+        // A file of its own beside the disk counts whole.
+        try write(first.appendingPathComponent("NVRAM").path, count: 4096)
+        #expect(DiskUsage.of(first, sharingWith: [image, second]).unsharedBytes == Int64(Self.megabyte / 8 + 4096))
+    }
+
+    @Test func theCloneFamilyFollowsWhatImagesWereBuiltFrom() {
+        let folder = { (name: String) in URL(fileURLWithPath: "/store/\(name)") }
+        let images: [(name: String, base: String?, folder: URL)] = [
+            ("A", nil, folder("A")), ("B", "A", folder("B")), ("C", nil, folder("C")), ("D", "B", folder("D")), ("E", "gone", folder("E")),
+        ]
+        let boxes: [(image: String, folder: URL)] = [("A", folder("a1")), ("C", folder("c1")), ("D", folder("d1")), ("gone", folder("g1"))]
+        let paths = { (urls: [URL]) in Set(urls.map(\.lastPathComponent)) }
+        #expect(paths(DiskUsage.cloneFamily(of: "B", images: images, boxes: boxes)) == ["A", "B", "D", "a1", "d1"])
+        #expect(paths(DiskUsage.cloneFamily(of: "C", images: images, boxes: boxes)) == ["C", "c1"])
+        // A box whose image is gone, and an image built from it, are still one family.
+        #expect(paths(DiskUsage.cloneFamily(of: "gone", images: images, boxes: boxes)) == ["E", "g1"])
+    }
 }

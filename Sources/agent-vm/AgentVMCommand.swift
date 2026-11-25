@@ -225,6 +225,38 @@ enum Output {
         return "\((bytes + 500_000) / 1_000_000) MB"
     }
 
+    /// What deleting `folder` (an image's or a box's) frees, measured against the other folders
+    /// of the clone family of `image` (DiskUsage.of(_:sharingWith:)): the images linked to it by
+    /// what they were built from, and their boxes. An image or box whose record cannot be read
+    /// may be of the family, so its folder is measured against too; when the images or boxes
+    /// cannot be listed at all, only the private sizes are read (DiskUsage.of(_:)). Either way
+    /// the figure may read low, never high.
+    static func diskUsage(of folder: URL, family image: String, options: StoreOptions) -> DiskUsage {
+        guard let images = try? options.imageStore.list(), let boxes = try? options.boxStore.list() else {
+            return DiskUsage.of(folder)
+        }
+        var family = DiskUsage.cloneFamily(of: image,
+                                           images: images.images.map { ($0.name, $0.record.derivedFrom?.image, $0.directory) },
+                                           boxes: boxes.boxes.map { ($0.record.image, $0.directory) })
+        if !images.problems.isEmpty {
+            family += unread(in: options.imageStore.imagesDirectory, listed: images.images.map(\.directory))
+        }
+        if !boxes.problems.isEmpty {
+            family += unread(in: options.boxStore.boxesDirectory, listed: boxes.boxes.map(\.directory))
+        }
+        let own = folder.standardizedFileURL.path
+        return DiskUsage.of(folder, sharingWith: family.filter { $0.standardizedFileURL.path != own })
+    }
+
+    /// The folders in a store's `directory` named as images and boxes are but not `listed`:
+    /// those whose records could not be read.
+    private static func unread(in directory: URL, listed: [URL]) -> [URL] {
+        let known = Set(listed.map(\.lastPathComponent))
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return names.filter { ImageStore.isValidName($0) && !known.contains($0) }
+            .map { directory.appendingPathComponent($0, isDirectory: true) }
+    }
+
     /// The folder of an image or box and the space it takes, as indented lines under its entry
     /// in a list. `others` names what it may share blocks with; `delete` is the command that
     /// frees the unshared part.

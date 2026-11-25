@@ -48,6 +48,117 @@ public struct DiskUsage: Equatable, Sendable, Encodable {
         return usage
     }
 
+    /// The usage of `folder`, with what deleting it frees measured against the folders whose
+    /// files may share its blocks (`others`: the images and boxes of its clone family).
+    ///
+    /// The private size alone (`of(_:)`) reads 0 for every file older than the newest local
+    /// Time Machine snapshot, which traps their blocks until macOS removes it (measured
+    /// 2026-11-25). Here a file the private size proves unshared counts whole; for the others,
+    /// the blocks no file in `others` uses are counted, from the files' physical extents,
+    /// which do not see snapshots: what deleting frees once local snapshots are gone. When an
+    /// extent map cannot be had, the private size stands in for that file (or for all, when a
+    /// file of `others` cannot be mapped), which may be low but never too high.
+    public static func of(_ folder: URL, sharingWith others: [URL]) -> DiskUsage {
+        var usage = DiskUsage(bytes: 0, unsharedBytes: 0)
+        var shared: [(path: String, privateSize: Int64)] = []
+        for path in regularFiles(folder) {
+            var info = stat()
+            guard lstat(path, &info) == 0 else {
+                continue
+            }
+            let allocated = Int64(info.st_blocks) * 512
+            let unshared = unsharedBytes(ofFile: path)
+            var after = stat()
+            if unshared == nil && lstat(path, &after) != 0 {
+                continue
+            }
+            usage.bytes += allocated
+            guard let total = usage.unsharedBytes, let unshared else {
+                usage.unsharedBytes = nil
+                continue
+            }
+            if unshared >= allocated {
+                usage.unsharedBytes = total + allocated
+            } else {
+                shared.append((path, unshared))
+            }
+        }
+        guard let total = usage.unsharedBytes, !shared.isEmpty else {
+            return usage
+        }
+        let immediate = shared.reduce(0) { $0 + $1.privateSize }
+        let blockSize = SessionUsage.blockSize(folder.path)
+        var theirs: [(start: Int64, length: Int64)] = []
+        for other in others {
+            for path in regularFiles(other) {
+                guard let extents = physicalExtents(path) else {
+                    // Gone since listed (a running box's record saved atomically, a log
+                    // rotated): it holds nothing now.
+                    var info = stat()
+                    if lstat(path, &info) != 0 {
+                        continue
+                    }
+                    usage.unsharedBytes = total + immediate
+                    return usage
+                }
+                theirs += extents
+            }
+        }
+        var mine: [(start: Int64, length: Int64)] = []
+        var fallback: Int64 = 0
+        for file in shared {
+            if let extents = physicalExtents(file.path) {
+                mine += extents
+            } else {
+                fallback += file.privateSize
+            }
+        }
+        func asRanges(_ extents: [(start: Int64, length: Int64)]) -> [(start: Int64, length: Int64)] {
+            return SessionUsage.blocks(extents, size: blockSize).map { ($0.start, $0.end - $0.start) }
+        }
+        usage.unsharedBytes = total + fallback + uncovered(asRanges(mine), by: asRanges(theirs))
+        return usage
+    }
+
+    /// The regular files in `folder` and below; symbolic links are not followed.
+    static func regularFiles(_ folder: URL) -> [String] {
+        var files: [String] = []
+        let paths = FileManager.default.enumerator(atPath: folder.path)
+        while let relative = paths?.nextObject() as? String {
+            let path = folder.appendingPathComponent(relative).path
+            var info = stat()
+            if lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG {
+                files.append(path)
+            }
+        }
+        return files
+    }
+
+    /// The folders whose files may share blocks with those of image `image` and its boxes: the
+    /// folder of every image linked to it through the images they were built from, in either
+    /// direction, and of every box made from one of those images. Images and boxes outside
+    /// it were cloned from other disks and share nothing with them.
+    public static func cloneFamily(of image: String, images: [(name: String, base: String?, folder: URL)],
+                                   boxes: [(image: String, folder: URL)]) -> [URL] {
+        var members: Set<String> = [image]
+        var grew = true
+        while grew {
+            grew = false
+            for entry in images {
+                let linked = members.contains(entry.name) || entry.base.map(members.contains) == true
+                guard linked else {
+                    continue
+                }
+                for name in [entry.name] + (entry.base.map { [$0] } ?? []) where !members.contains(name) {
+                    members.insert(name)
+                    grew = true
+                }
+            }
+        }
+        return images.filter { members.contains($0.name) }.map(\.folder)
+            + boxes.filter { members.contains($0.image) }.map(\.folder)
+    }
+
     /// The bytes of one file that no clone shares, or nil when the volume does not say.
     static func unsharedBytes(ofFile path: String) -> Int64? {
         var request = attrlist()

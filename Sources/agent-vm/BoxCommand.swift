@@ -161,15 +161,15 @@ struct BoxCommand: ParsableCommand {
             var needs: [BoxNeed]
 
             /// `image`: the box's image's record now, nil when it is gone. `memory`: a running
-            /// box's memory figures too (BoxStatus.of).
-            init(_ box: Box, image: ImageRecord?, sizes: Bool = false, memory: Bool = false) {
+            /// box's memory figures too (BoxStatus.of). `diskUsage`: its space, as the caller measured it.
+            init(_ box: Box, image: ImageRecord?, diskUsage: DiskUsage? = nil, memory: Bool = false) {
                 self.status = BoxStatus.of(box, memory: memory)
                 self.box = box.record
                 self.needs = box.record.needs(image: image)
                 // Held by a supervisor (or, briefly, by another command changing the box).
                 self.running = status.state != .stopped
                 self.path = box.directory.path
-                self.diskUsage = sizes ? DiskUsage.of(box.directory) : nil
+                self.diskUsage = diskUsage
             }
 
             private enum Keys: String, CodingKey {
@@ -343,9 +343,14 @@ struct BoxCommand: ParsableCommand {
             discussion: """
                 The box's `box status`, plus its space: all of it, and the part no image or \
                 other box shares, which is what `box delete` frees (what the box wrote, plus \
-                image blocks the image rewrote after the box was made). With --json, the status \
+                image blocks the image rewrote after the box was made that no other box holds). \
+                With --json, the status \
                 entry with `diskUsage` (`bytes`, and `unsharedBytes` unless the volume does not \
-                report it). Measuring takes a moment: about 0.1 s per disk.
+                report it). The part no other shares is counted from the disks' blocks, against \
+                the image, the images linked to it by what they were built from, and their \
+                boxes: what deleting frees once macOS has removed its local Time Machine \
+                snapshots, which keep deleted data for up to a day. Measuring takes a moment: \
+                about 0.1 to 0.3 s for each disk of that family.
                 """)
 
         @Argument(help: "The box name.")
@@ -355,7 +360,8 @@ struct BoxCommand: ParsableCommand {
 
         func run() throws {
             let box = try options.boxStore.box(named: name)
-            let entry = List.Entry(box, image: List.Entry.image(of: box, in: options.imageStore), sizes: true, memory: true)
+            let entry = List.Entry(box, image: List.Entry.image(of: box, in: options.imageStore),
+                                   diskUsage: Output.diskUsage(of: box.directory, family: box.record.image, options: options), memory: true)
             if options.json {
                 try Output.json(entry)
                 return

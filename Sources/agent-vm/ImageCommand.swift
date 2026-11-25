@@ -887,7 +887,13 @@ struct ImageCommand: ParsableCommand {
                 with --from, also what its disk added over the image it was built from. With \
                 --json, the list entry with `diskUsage` (`bytes`, and `unsharedBytes` unless the \
                 volume does not report it) and `addedOverBase` (`image`, `bytes`). Measuring \
-                takes a moment: about 0.1 s per disk, and 0.3 s more for the growth over a base.
+                takes a moment: about 0.1 to 0.3 s for each disk of the image's family (the \
+                images linked to it by what they were built from, and their boxes), against \
+                which the part no other shares is counted from the disks' blocks: what \
+                deleting frees once macOS has removed its local Time Machine snapshots. The \
+                growth over a base takes about 0.3 s more. A disk cloned from a raw file of \
+                yours (`image create --cloud-image` with a raw disk) shares its blocks with \
+                that file, which is not seen: deleting frees them only once the file is gone.
                 """)
 
         @Argument(help: "The image name.")
@@ -906,7 +912,7 @@ struct ImageCommand: ParsableCommand {
                 base = List.base(of: image.record, among: images)
             }
             let entry = List.Entry(record: image.record, path: image.directory.path,
-                                   diskUsage: DiskUsage.of(image.directory), addedOverBase: added,
+                                   diskUsage: Output.diskUsage(of: image.directory, family: image.name, options: options), addedOverBase: added,
                                    updating: image.record.state == .ready && options.imageStore.isBeingChanged(image),
                                    macOSUpdate: NewestMacOS.read(root: options.imageStore.root)?.update(for: image.record), base: base)
             if options.json {
