@@ -22,7 +22,7 @@ struct SessionCommand: ParsableCommand {
             State lives in $AGENT_VM_HOME (default ~/Library/Application Support/agent-vm); the \
             project must be on the same APFS volume.
             """,
-        subcommands: [Start.self, List.self, Usage.self, Report.self, End.self, Undo.self, Discard.self]
+        subcommands: [Start.self, List.self, Usage.self, Scan.self, Report.self, End.self, Undo.self, Discard.self]
     )
 
     struct Start: ParsableCommand {
@@ -179,6 +179,51 @@ struct SessionCommand: ParsableCommand {
             lines.append("Measured \(Output.time(usage.measuredAt)); figures count what is freed once macOS has removed its local Time Machine snapshots.")
             lines.append("Discard with: agent-vm session discard <id>, or --older-than DAYS")
             return lines
+        }
+    }
+
+    struct Scan: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "List what a project holds that a session's snapshot could leave out.",
+            discussion: """
+                A snapshot clones the whole project, build output included, and build output is \
+                what changes and goes most: it is what makes old snapshots hold the most. This \
+                lists the folders that look like build output (.build, build, DerivedData, \
+                node_modules, target, dist, out, .gradle, __pycache__, .venv, Pods, .swiftpm), \
+                with their size and why, and marks as suggested those that are plainly \
+                rebuildable: named so and with the file that makes them beside them \
+                (Package.swift, Cargo.toml, package.json...) or ignored by a .gitignore. It also \
+                lists, never suggested, folders git ignores of 1 GB or more and any folder of \
+                5 GB or more near the top of the project: they may hold work that exists \
+                nowhere else. The .gitignore files are read here; git is never run. Nothing is \
+                changed. With --json: `project`, `candidates` (`path`, `bytes`, `files`, `kind`: \
+                build, ignored or large, `reasons`, `suggested`) and `notes`.
+                """)
+
+        @Option(name: .long, help: "The project folder.")
+        var project: String
+
+        @OptionGroup var options: StoreOptions
+
+        func run() throws {
+            let path = try options.store.validatedProject(project)
+            let scan = SessionScan.scan(path)
+            if options.json {
+                try Output.json(scan)
+                return
+            }
+            if scan.candidates.isEmpty {
+                print("Nothing in \(Printable.line(path)) looks like build output, and no folder is large.")
+            } else {
+                print("In \(Printable.line(path)):")
+                for candidate in scan.candidates {
+                    let mark = candidate.suggested ? "suggested" : "         "
+                    print("  \(mark)  \(Printable.line(candidate.path))  \(StoreCommand.Logs.size(candidate.bytes)), \(candidate.files) file\(candidate.files == 1 ? "" : "s")  (\(candidate.reasons.joined(separator: "; ")))\(candidate.inside.map { ", inside \(Printable.line($0))" } ?? "")")
+                }
+            }
+            for note in scan.notes {
+                print("  note: \(Printable.line(note))")
+            }
         }
     }
 

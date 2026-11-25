@@ -568,3 +568,24 @@ test_sessions_expire_only_when_the_store_says_so() {
     run_avm session list --json
     assert_json 0.state ended || return 1
 }
+
+# session scan lists build output with its size and why, and changes nothing.
+test_scan_lists_build_output() {
+    local _project="$SCRATCH/project"
+    make_project "$_project"
+    printf '// swift-tools-version:6.0\n' > "$_project/Package.swift"
+    /bin/mkdir -p "$_project/.build/debug"
+    printf 'object' > "$_project/.build/debug/app.o"
+    run_avm session scan --project "$_project" --json
+    assert_status 0 || return 1
+    assert_json candidates.0.path .build || return 1
+    assert_json candidates.0.suggested true || return 1
+    assert_json candidates.0.kind build || return 1
+    assert_json candidates.1 "" || return 1
+    run_avm session scan --project "$_project"
+    assert_status 0 || return 1
+    assert_out_contains "suggested  .build" || return 1
+    assert_out_contains "Package.swift beside it" || return 1
+    run_avm session list --json
+    assert_json 0 "" || return 1
+}
