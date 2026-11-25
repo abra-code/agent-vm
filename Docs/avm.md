@@ -200,7 +200,7 @@ After the session, avm lists what changed since the snapshot, on the whole windo
   - another session is already active for the folder (another avm, or an application): its snapshot covers this run too, so going on is the default. This run then has no report of its own: what it changes shows in that session's report, and an undo of that session takes it back too;
   - the folder is on another volume than the store, or the snapshot failed: going on means nothing can be undone, so stopping is the default.
 - **A session that ends with a signal** (the terminal closed, `kill`): nothing is asked; the session is ended, kept for undo, and avm exits with 128 + the signal. A Control-C while the report is made or the undo runs takes effect after that step, never halfway. A Control-C while the snapshot is taken stops the copy (since 0.7.29; before, it waited for the copy to end): what was copied is removed, no session is made, nothing is run, and avm exits with 130.
-- **Kept snapshots take space** as the folder changes: `agent-vm session discard --older-than 7` frees those that ended more than a week ago.
+- **Kept snapshots take space** as the folder changes: build output that is rebuilt and test files that are deleted stay in every snapshot taken before, and deleting them from the folder frees nothing while a session holds them. `agent-vm session usage` says what each folder's sessions hold and what discarding them frees (since 0.8.13); `agent-vm session discard --older-than 7` frees those that ended more than a week ago, and `agent-vm store sessions --discard-after 7` makes that happen on its own at the end of every session.
 
 
 ### What is snapshotted, per folder
