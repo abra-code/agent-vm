@@ -95,6 +95,11 @@ public struct DiskUsage: Equatable, Sendable, Encodable {
             return nil
         }
         defer { close(descriptor) }
+        return physicalExtents(descriptor: descriptor)
+    }
+
+    /// The same for a file already open; the caller closes it.
+    static func physicalExtents(descriptor: Int32) -> [(start: Int64, length: Int64)]? {
         var extents: [(start: Int64, length: Int64)] = []
         var offset: off_t = 0
         while true {

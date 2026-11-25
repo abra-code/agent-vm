@@ -541,6 +541,8 @@ public struct SessionStore: Sendable {
             }
             let updated = Session(record: record, directory: current.directory)
             try save(updated)
+            // The measured table stays right without measuring again (SessionUsage).
+            SessionUsage.forget([id], in: self)
             return updated
         }
     }
@@ -678,7 +680,7 @@ public struct SessionStore: Sendable {
 
     // MARK: - Persistence
 
-    private func withLock<T>(_ body: () throws -> T) throws -> T {
+    func withLock<T>(_ body: () throws -> T) throws -> T {
         try StoreRoot.prepare(root)
         try FileSystem.makeDirectories(sessionsDirectory.path)
         return try FileSystem.withExclusiveLock(at: sessionsDirectory.appendingPathComponent(".lock").path, body)
