@@ -49,6 +49,82 @@ public struct RestoreImageCache: Sendable {
         return directory.appendingPathComponent(".lock").path
     }
 
+    /// What the cache holds, for `status`: from file sizes alone (`images()` asks
+    /// Virtualization about each file, about a second each).
+    public struct Totals: Encodable, Equatable, Sendable {
+        /// Complete restore images (`.ipsw`), links to files elsewhere included.
+        public var count: Int
+        /// What removing them frees: the space of the files kept here (a link frees nothing).
+        public var bytes: Int64
+        /// Space of interrupted downloads (`.part`), which `fetch-ipsw` resumes.
+        public var partialBytes: Int64
+        public var directory: String
+    }
+
+    public func totals() -> Totals {
+        var totals = Totals(count: 0, bytes: 0, partialBytes: 0, directory: directory.path)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names where !name.hasPrefix(".") {
+            var info = stat()
+            guard lstat(directory.appendingPathComponent(name).path, &info) == 0 else {
+                continue
+            }
+            let kind = info.st_mode & S_IFMT
+            let allocated = kind == S_IFREG ? Int64(info.st_blocks) * 512 : 0
+            if name.hasSuffix(".ipsw") && (kind == S_IFREG || kind == S_IFLNK) {
+                totals.count += 1
+                totals.bytes += allocated
+            } else if name.hasSuffix(".ipsw.part") {
+                totals.partialBytes += allocated
+            }
+        }
+        return totals
+    }
+
+    /// What `remove` took away.
+    public struct Removal: Encodable, Equatable, Sendable {
+        public var name: String
+        /// The space the removed files held here (a link to a file elsewhere frees nothing).
+        public var bytes: Int64
+        /// The paths removed: the file, and any partial download of it with its state.
+        public var removed: [String]
+    }
+
+    /// Removes the restore image `name` (a plain file name in the cache), with any partial
+    /// download of the same name. A link is removed, never the file it points to. Refused while
+    /// a download holds the cache's lock.
+    public func remove(_ name: String) throws -> Removal {
+        guard !name.contains("/"), let file = try? self.file(for: URL(fileURLWithPath: name)), file.lastPathComponent == name else {
+            throw AgentVMError.restoreImageNotFound(name)
+        }
+        guard FileSystem.exists(directory.path),
+              let lock = try FolderLock.tryAcquire(lockPath, patience: .seconds(1)) else {
+            if FileSystem.exists(directory.path) {
+                throw AgentVMError.restoreImageBusy(name: name, reason: "a restore image is being downloaded; try again when `agent-vm image fetch-ipsw` has ended")
+            }
+            throw AgentVMError.restoreImageNotFound(name)
+        }
+        defer { withExtendedLifetime(lock) {} }
+        var removal = Removal(name: name, bytes: 0, removed: [])
+        for path in [file.path, partialFile(for: file).path, stateFile(for: file).path] {
+            var info = stat()
+            guard lstat(path, &info) == 0 else {
+                continue
+            }
+            guard unlink(path) == 0 else {
+                throw AgentVMError.system(operation: "remove \(path)", code: errno)
+            }
+            if info.st_mode & S_IFMT == S_IFREG {
+                removal.bytes += Int64(info.st_blocks) * 512
+            }
+            removal.removed.append(path)
+        }
+        guard !removal.removed.isEmpty else {
+            throw AgentVMError.restoreImageNotFound(name)
+        }
+        return removal
+    }
+
     /// The complete restore images here, each read by Virtualization (about a second each):
     /// newest macOS first, and those it cannot use last. Partial downloads are left out.
     public func images() async -> [CachedRestoreImage] {

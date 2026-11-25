@@ -1430,3 +1430,46 @@ test_box_events_record_rule_changes() {
     assert_status 0 || return 1
     assert_eq "$(printf '%s' "$OUT" | /usr/bin/jq -r '[.[].event] | join(" ")')" "rules rules start share type send ready" "the kept events" || return 1
 }
+
+# A downloaded restore image shows in status and can be removed with its partial download.
+test_restore_images_show_in_status_and_can_be_removed() {
+    local _cache="$AGENT_VM_HOME/Cache/ipsw"
+    /bin/mkdir -p "$_cache"
+    /bin/dd if=/dev/urandom of="$_cache/UniversalMac_27.1_26B1_Restore.ipsw" bs=4096 count=256 2>/dev/null
+    local _status=$?
+    [ "$_status" -eq 0 ] || { fail "could not write the restore image"; return 1; }
+    printf 'part' > "$_cache/UniversalMac_27.1_26B1_Restore.ipsw.part"
+
+    run_avm status --json
+    assert_status 0 || return 1
+    assert_json restoreImages.count 1 || return 1
+    assert_json restoreImages.bytes 1048576 || return 1
+    run_avm status
+    assert_out_contains "macOS restore images: 1, 1 MB, and 4 KB of an interrupted download" || return 1
+
+    run_avm image fetch-ipsw --remove ../ipsw/UniversalMac_27.1_26B1_Restore.ipsw
+    assert_status 1 || return 1
+    assert_exists "$_cache/UniversalMac_27.1_26B1_Restore.ipsw" || return 1
+    run_avm image fetch-ipsw --remove UniversalMac_27.1_26B1_Restore.ipsw --json
+    assert_status 0 || return 1
+    # The image and its 4 KB partial download.
+    assert_json bytes 1052672 || return 1
+    assert_missing "$_cache/UniversalMac_27.1_26B1_Restore.ipsw" || return 1
+    assert_missing "$_cache/UniversalMac_27.1_26B1_Restore.ipsw.part" || return 1
+    run_avm image fetch-ipsw --remove UniversalMac_27.1_26B1_Restore.ipsw
+    assert_status 1 || return 1
+    assert_err_contains "no restore image UniversalMac_27.1_26B1_Restore.ipsw in the store" || return 1
+    # A partial download alone is removed as such.
+    printf 'part' > "$_cache/UniversalMac_27.2_26C1_Restore.ipsw.part"
+    run_avm image fetch-ipsw --remove UniversalMac_27.2_26C1_Restore.ipsw
+    assert_status 0 || return 1
+    assert_out_contains "Removed the partial download of UniversalMac_27.2_26C1_Restore.ipsw" || return 1
+    # Run as a job, a removal does not count as a job that needs restore images.
+    printf 'x' > "$_cache/UniversalMac_27.3_26D1_Restore.ipsw"
+    run_avm job start -- image fetch-ipsw --remove UniversalMac_27.3_26D1_Restore.ipsw
+    assert_status 0 || return 1
+    wait_for_job "$OUT" done || return 1
+    assert_missing "$_cache/UniversalMac_27.3_26D1_Restore.ipsw" || return 1
+    run_avm image fetch-ipsw --remove x.ipsw --list
+    assert_status 64 || return 1
+}

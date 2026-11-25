@@ -33,7 +33,10 @@ struct StatusCommand: AsyncParsableCommand {
             `ended`, `undone` and `discarded`, `unmeasured`, those the last `session usage` \
             does not have, and from it `measuredAt`, `bytes` and `freedIfAllDiscardedBytes`, \
             left out when it never ran; `sessions` itself is left out when the sessions \
-            cannot be listed). --check-updates asks Apple for the newest \
+            cannot be listed), and `restoreImages` (the macOS restore images kept for \
+            `image create --ipsw`: `count`, `bytes`, what removing them frees, `partialBytes` \
+            of an interrupted download, and `directory`; from file sizes alone). \
+            --check-updates asks Apple for the newest \
             macOS this Mac's virtual machines can run (the lookup of `image fetch-ipsw \
             --check`; it needs the internet) and keeps the answer in the store; from then on \
             `status` and `image list` name, without a network, each ready image that is \
@@ -62,6 +65,9 @@ struct StatusCommand: AsyncParsableCommand {
         /// Sessions by state, and the figures of the last `session usage` with the states
         /// of now; absent when the sessions could not be listed.
         var sessions: SessionUsage.Summary?
+        /// The macOS restore images kept in Cache/ipsw/ (`image fetch-ipsw --list`), from
+        /// file sizes alone.
+        var restoreImages: RestoreImageCache.Totals
         /// The newest macOS for this Mac's virtual machines, as Apple last said; absent when
         /// it was never asked.
         var newestMacOS: NewestMacOS?
@@ -133,6 +139,7 @@ struct StatusCommand: AsyncParsableCommand {
             runningVMs: .init(count: runningCount, limit: HostReport.macOSGuestLimit, linuxBoxes: linux.boxes, linuxImages: linux.images),
             keptLogs: KeptLogs(root: root).totals(),
             sessions: sessions,
+            restoreImages: RestoreImageCache(root: root).totals(),
             newestMacOS: newest, newestMacOSError: newestError)
         if options.json {
             try Output.json(summary)
@@ -260,6 +267,15 @@ struct StatusCommand: AsyncParsableCommand {
             lines.append("Virtual machines running on this Mac (any application): \(count)\(linuxNote); at most \(limit) macOS guests at once")
         } else {
             lines.append("Virtual machines running on this Mac: could not be counted; at most \(limit) macOS guests at once")
+        }
+        let restore = summary.restoreImages
+        if restore.count > 0 || restore.partialBytes > 0 {
+            var line = "macOS restore images: \(restore.count), \(StoreCommand.Logs.size(restore.bytes))"
+            if restore.partialBytes > 0 {
+                line += ", and \(StoreCommand.Logs.size(restore.partialBytes)) of an interrupted download"
+            }
+            line += " (agent-vm image fetch-ipsw --list; --remove NAME deletes one)"
+            lines.append(line)
         }
         if let line = sessionsLine(summary.sessions) {
             lines.append(line)

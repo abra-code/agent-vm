@@ -21,7 +21,9 @@ extension ImageCommand {
                 and the next run resumes it. It refuses to start when less than 10 GB would \
                 stay free. The file is checked to be a restore image Virtualization can load before it is put in \
                 place. --check only says what would be downloaded, and whether it fits. --list \
-                shows the restore images already downloaded, for `image create --ipsw`. With \
+                shows the restore images already downloaded, for `image create --ipsw`. --remove \
+                NAME deletes one of them (and any partial download of it), refused while a \
+                download runs or a job that names a restore image runs or waits. With \
                 --json, progress events go to stderr (step download) and the result to stdout.
                 """)
 
@@ -31,11 +33,14 @@ extension ImageCommand {
         @Flag(name: .long, help: "Only list the restore images already downloaded, newest first, and which one `image create --ipsw latest` uses; no network.")
         var list = false
 
+        @Option(name: .long, help: ArgumentHelp("Remove this downloaded restore image (a file name `--list` shows), with any partial download of it; no network.", valueName: "name"))
+        var remove: String?
+
         @OptionGroup var options: StoreOptions
 
         func validate() throws {
-            if list && check {
-                throw ValidationError("give --list or --check, not both")
+            if [list, check, remove != nil].filter({ $0 }).count > 1 {
+                throw ValidationError("give one of --list, --check and --remove")
             }
         }
 
@@ -63,6 +68,10 @@ extension ImageCommand {
             let json = options.json
             let emit: @Sendable (ProgressEvent) -> Void = { Events.emit($0, json: json) }
             let cache = RestoreImageCache(root: SessionStore.defaultRoot())
+            if let remove {
+                try ImageCommand.removeIPSW(remove, cache: cache, options: options)
+                return
+            }
             if list {
                 try await ImageCommand.listIPSWs(cache, json: json)
                 return
@@ -173,6 +182,40 @@ extension ImageCommand {
         var latest: Bool
         /// Why Virtualization cannot use the file.
         var problem: String?
+    }
+
+    /// `fetch-ipsw --remove`: refused while a job that downloads a restore image or installs
+    /// from one (`--ipsw`) runs or waits, since it would lose the file it reads; then the cache
+    /// removes the file under its download lock. A `fetch-ipsw` job that only lists, checks or
+    /// removes reads no file that must stay (a removal run as a job is one of them).
+    @MainActor
+    static func removeIPSW(_ name: String, cache: RestoreImageCache, options: StoreOptions) throws {
+        let (jobs, _) = try options.jobStore.list()
+        if let job = jobs.first(where: { !$0.state.isFinished && needsRestoreImages($0.targets, $0.command) }) {
+            throw AgentVMError.restoreImageBusy(name: name, reason: "job \(job.id) (\(job.state.rawValue)) downloads or installs a restore image; try again when it has ended (`agent-vm job list`)")
+        }
+        let removal = try cache.remove(name)
+        if options.json {
+            try Output.json(removal)
+            return
+        }
+        let wholeFile = removal.removed.contains(cache.directory.appendingPathComponent(name).path)
+        print("Removed \(wholeFile ? "the restore image" : "the partial download of") \(Printable.line(name)): \(StoreCommand.Logs.size(removal.bytes)) freed")
+        if wholeFile && cache.totals().count == 0 {
+            print("  a new macOS image needs a restore image again: agent-vm image fetch-ipsw (about 27 GB)")
+        }
+    }
+
+    /// Whether a job with these targets and arguments downloads a restore image or installs
+    /// from one. Options may be written `--ipsw VALUE` or `--ipsw=VALUE`.
+    static func needsRestoreImages(_ targets: [String], _ command: [String]) -> Bool {
+        func has(_ option: String) -> Bool {
+            return command.contains { $0 == option || $0.hasPrefix(option + "=") }
+        }
+        if has("--ipsw") {
+            return true
+        }
+        return targets.contains("ipsw") && !has("--list") && !has("--check") && !has("--remove")
     }
 
     @MainActor

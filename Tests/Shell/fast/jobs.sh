@@ -5,19 +5,6 @@
 # a moment without a virtual machine (a restore image listing, a stop of a box that is not
 # running); Tests/AgentVMKitTests/JobTests.swift runs long jobs, cancel and a lost runner.
 
-# wait_for_job <id> <state>: waits up to 10 s until `job list --json` shows the job in <state>.
-wait_for_job() {
-    local _tries=0
-    local _state
-    while [ "$_tries" -lt 100 ]; do
-        _state="$("$AGENT_VM" job list --json | /usr/bin/jq -r --arg id "$1" '.[] | select(.id == $id) | .state')"
-        [ "$_state" = "$2" ] && return 0
-        /bin/sleep 0.1
-        _tries=$((_tries + 1))
-    done
-    fail "job $1: expected state $2, last seen [$_state]"
-}
-
 test_a_job_runs_only_agent_vm_long_commands() {
     run_avm job start -- image list
     assert_status 64 || return 1

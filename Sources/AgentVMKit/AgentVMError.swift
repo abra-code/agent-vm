@@ -78,6 +78,10 @@ public enum AgentVMError: Error, Equatable, CustomStringConvertible {
     case boxNotFound(String)
     /// No folder of that name in Logs/ (KeptLogs).
     case keptLogsNotFound(String)
+    /// No restore image of that name in Cache/ipsw/ (`image fetch-ipsw --remove`).
+    case restoreImageNotFound(String)
+    /// A download, or a job that names a restore image, would lose the file it reads.
+    case restoreImageBusy(name: String, reason: String)
     /// The box's supervisor runs; stop the box first.
     case boxRunning(String)
     case boxNotRunning(String)
@@ -237,6 +241,10 @@ public enum AgentVMError: Error, Equatable, CustomStringConvertible {
             return "no box \(name); `agent-vm box list` shows the existing ones"
         case let .keptLogsNotFound(id):
             return "no kept logs \(Printable.line(id, limit: 100)); `agent-vm store logs` lists them"
+        case let .restoreImageNotFound(name):
+            return "no restore image \(Printable.line(name, limit: 100)) in the store; `agent-vm image fetch-ipsw --list` lists them"
+        case let .restoreImageBusy(name, reason):
+            return "cannot remove the restore image \(Printable.line(name, limit: 100)): \(reason)"
         case let .boxRunning(name):
             return "box \(name) is running; stop it first with `agent-vm box stop \(name)`"
         case let .boxNotRunning(name):

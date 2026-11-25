@@ -141,6 +141,19 @@ assert_json() {
     [ "$_value" = "$2" ] || fail "JSON $1: expected [$2], got [$_value]"
 }
 
+# wait_for_job <id> <state>: waits up to 10 s until `job list --json` shows the job in <state>.
+wait_for_job() {
+    local _tries=0
+    local _state
+    while [ "$_tries" -lt 100 ]; do
+        _state="$("$AGENT_VM" job list --json | /usr/bin/jq -r --arg id "$1" '.[] | select(.id == $id) | .state')"
+        [ "$_state" = "$2" ] && return 0
+        /bin/sleep 0.1
+        _tries=$((_tries + 1))
+    done
+    fail "job $1: expected state $2, last seen [$_state]"
+}
+
 # assert_err_events: with --json, every line on stderr is a progress event (one JSON object),
 # and there is at least one. A failed command's plain "Error: ..." message comes last and may
 # span several lines (a recipe step's output), so the check stops there.
