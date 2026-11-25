@@ -22,7 +22,7 @@ struct SessionCommand: ParsableCommand {
             State lives in $AGENT_VM_HOME (default ~/Library/Application Support/agent-vm); the \
             project must be on the same APFS volume.
             """,
-        subcommands: [Start.self, List.self, Usage.self, Scan.self, Report.self, End.self, Undo.self, Discard.self]
+        subcommands: [Start.self, List.self, Usage.self, Scan.self, Exclusions.self, Report.self, End.self, Undo.self, Discard.self]
     )
 
     struct Start: ParsableCommand {
@@ -197,7 +197,7 @@ struct SessionCommand: ParsableCommand {
                 5 GB or more near the top of the project: they may hold work that exists \
                 nowhere else. The .gitignore files are read here; git is never run. Nothing is \
                 changed. With --json: `project`, `candidates` (`path`, `bytes`, `files`, `kind`: \
-                build, ignored or large, `reasons`, `suggested`) and `notes`.
+                build, ignored or large, `reasons`, `suggested`, `inside`, `excluded`), `excluded` (the saved exclusions, `session exclusions`) and `notes`.
                 """)
 
         @Option(name: .long, help: "The project folder.")
@@ -207,7 +207,12 @@ struct SessionCommand: ParsableCommand {
 
         func run() throws {
             let path = try options.store.validatedProject(project)
-            let scan = SessionScan.scan(path)
+            var scan = SessionScan.scan(path)
+            do {
+                scan.mark(excluded: try options.store.exclusions().paths(for: path))
+            } catch {
+                scan.notes.append("what is left out already is not known: \(error)")
+            }
             if options.json {
                 try Output.json(scan)
                 return
@@ -217,12 +222,108 @@ struct SessionCommand: ParsableCommand {
             } else {
                 print("In \(Printable.line(path)):")
                 for candidate in scan.candidates {
-                    let mark = candidate.suggested ? "suggested" : "         "
+                    let mark = candidate.excluded ? "left out " : candidate.suggested ? "suggested" : "         "
                     print("  \(mark)  \(Printable.line(candidate.path))  \(StoreCommand.Logs.size(candidate.bytes)), \(candidate.files) file\(candidate.files == 1 ? "" : "s")  (\(candidate.reasons.joined(separator: "; ")))\(candidate.inside.map { ", inside \(Printable.line($0))" } ?? "")")
                 }
             }
             for note in scan.notes {
                 print("  note: \(Printable.line(note))")
+            }
+        }
+    }
+
+    struct Exclusions: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Show or change what a project's sessions leave out of their snapshots.",
+            discussion: """
+                The paths are relative to the project, as `session scan` lists them, and are \
+                kept in agent-vm's store, not in the project. `session start` leaves them out \
+                of the snapshot, so a session's undo can never restore them: give only what can \
+                be made again, such as build output. Refused: absolute paths, . and .., the \
+                project itself, and .git or anything in a git folder. A path need not exist yet. \
+                Without a change, shows the list; without --project, every project's. With \
+                --json: `project`, `paths` and `changedAt` (absent when the list is empty), or \
+                `projects` with one of those for each project.
+                """)
+
+        @Option(name: .long, help: "The project folder.")
+        var project: String?
+
+        @Option(name: .long, help: "Replace the list with these paths (repeatable).")
+        var set: [String] = []
+
+        @Option(name: .long, help: "Add a path to the list (repeatable).")
+        var add: [String] = []
+
+        @Option(name: .long, help: "Take a path off the list (repeatable).")
+        var remove: [String] = []
+
+        @Flag(name: .long, help: "Empty the list.")
+        var clear = false
+
+        @OptionGroup var options: StoreOptions
+
+        struct Listed: Encodable {
+            var project: String
+            var paths: [String]
+            var changedAt: Date?
+        }
+
+        struct All: Encodable {
+            var projects: [Listed]
+        }
+
+        func validate() throws {
+            let replacing = !set.isEmpty || clear
+            guard !(replacing && (!add.isEmpty || !remove.isEmpty)), !(clear && !set.isEmpty) else {
+                throw ValidationError("--set and --clear replace the whole list: use them alone, not with --add or --remove, nor with each other")
+            }
+            guard project != nil || (!replacing && add.isEmpty && remove.isEmpty) else {
+                throw ValidationError("a change needs --project")
+            }
+        }
+
+        func run() throws {
+            let store = options.store
+            guard let project else {
+                let all = try store.exclusions()
+                let listed = all.projects.keys.sorted().map { Listed(project: $0, paths: all.projects[$0]!.paths, changedAt: all.projects[$0]!.changedAt) }
+                if options.json {
+                    try Output.json(All(projects: listed))
+                } else if listed.isEmpty {
+                    print("No project leaves anything out of its snapshots.")
+                } else {
+                    for entry in listed {
+                        print("\(Printable.line(entry.project)): \(entry.paths.map { Printable.line($0) }.joined(separator: ", "))")
+                    }
+                }
+                return
+            }
+            let path = try store.validatedProject(project)
+            let changing = clear || !set.isEmpty || !add.isEmpty || !remove.isEmpty
+            if changing {
+                try store.changeExclusions(for: path) { current in
+                    if clear {
+                        return []
+                    }
+                    if !set.isEmpty {
+                        return set
+                    }
+                    let removed = Set(try remove.map(SessionExclusions.normalized))
+                    return current.filter { !removed.contains($0) } + add
+                }
+            }
+            let all = try store.exclusions()
+            let listed = Listed(project: path, paths: all.paths(for: path), changedAt: all.projects[path]?.changedAt)
+            if options.json {
+                try Output.json(listed)
+            } else if listed.paths.isEmpty {
+                print("Nothing is left out of the snapshots of \(Printable.line(path)).")
+            } else {
+                print("Left out of the snapshots of \(Printable.line(path)), so undo cannot restore them:")
+                for entry in listed.paths {
+                    print("  \(Printable.line(entry))")
+                }
             }
         }
     }

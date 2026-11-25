@@ -44,11 +44,24 @@ public struct SessionScan: Codable, Equatable, Sendable {
         /// The listed candidate this one is inside (a large folder can hold build output), so
         /// sizes are not added twice; absent for one inside no other.
         public var inside: String?
+        /// Left out of the project's snapshots already (`session exclusions`), itself or a
+        /// folder holding it.
+        public var excluded = false
     }
 
     public var project: String
     public var candidates: [Candidate]
     public var notes: [String]
+    /// The project's saved exclusions, as `mark(excluded:)` was given them.
+    public var excluded: [String] = []
+
+    /// Marks the candidates the saved exclusions `paths` already leave out.
+    public mutating func mark(excluded paths: [String]) {
+        excluded = paths
+        for index in candidates.indices {
+            candidates[index].excluded = paths.contains { RelativePath.isWithin(candidates[index].path, $0) }
+        }
+    }
 
     /// Build output's names, and the files beside it that say it is (a name ending in "/" is a
     /// folder, one starting with "*" a suffix).

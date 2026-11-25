@@ -589,3 +589,35 @@ test_scan_lists_build_output() {
     run_avm session list --json
     assert_json 0 "" || return 1
 }
+
+# session exclusions keeps a project's list in the store, never in the project, and refuses
+# what can never be left out.
+test_exclusions_set_add_remove_clear() {
+    local _project="$SCRATCH/project"
+    make_project "$_project"
+    printf '// swift-tools-version:6.0\n' > "$_project/Package.swift"
+    /bin/mkdir -p "$_project/.build"
+    printf 'object' > "$_project/.build/app.o"
+    run_avm session exclusions --project "$_project" --add ./.build/ --add web/node_modules --json
+    assert_status 0 || return 1
+    assert_json paths.0 .build || return 1
+    assert_json paths.1 web/node_modules || return 1
+    run_avm session exclusions --project "$_project" --remove web/node_modules
+    assert_status 0 || return 1
+    assert_out_contains "so undo cannot restore them" || return 1
+    assert_not_contains "$OUT" "node_modules" "stdout" || return 1
+    run_avm session scan --project "$_project"
+    assert_out_contains "left out   .build" || return 1
+    run_avm session exclusions --project "$_project" --add .git/hooks
+    assert_status 1 || return 1
+    assert_err_contains "a git folder is what undo protects most" || return 1
+    run_avm session exclusions --project "$_project" --set target --add x
+    [ "$STATUS" -ne 0 ] || fail "--set with --add was accepted" || return 1
+    run_avm session exclusions --json
+    assert_json projects.0.paths.0 .build || return 1
+    run_avm session exclusions --project "$_project" --clear
+    assert_out_contains "Nothing is left out" || return 1
+    run_avm session exclusions
+    assert_out_contains "No project leaves anything out" || return 1
+    [ ! -e "$_project/.agent-vm" ] || fail "the project gained a file" || return 1
+}
