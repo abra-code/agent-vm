@@ -200,7 +200,7 @@ After the session, avm lists what changed since the snapshot, on the whole windo
   - another session is already active for the folder (another avm, or an application): its snapshot covers this run too, so going on is the default. This run then has no report of its own: what it changes shows in that session's report, and an undo of that session takes it back too;
   - the folder is on another volume than the store, or the snapshot failed: going on means nothing can be undone, so stopping is the default.
 - **A session that ends with a signal** (the terminal closed, `kill`): nothing is asked; the session is ended, kept for undo, and avm exits with 128 + the signal. A Control-C while the report is made or the undo runs takes effect after that step, never halfway. A Control-C while the snapshot is taken stops the copy (since 0.7.29; before, it waited for the copy to end): what was copied is removed, no session is made, nothing is run, and avm exits with 130.
-- **Kept snapshots take space** as the folder changes: build output that is rebuilt and test files that are deleted stay in every snapshot taken before, and deleting them from the folder frees nothing while a session holds them. `agent-vm session usage` says what each folder's sessions hold and what discarding them frees (since 0.8.13); `agent-vm session discard --older-than 7` frees those that ended more than a week ago, and `agent-vm store sessions --discard-after 7` makes that happen on its own at the end of every session.
+- **Kept snapshots take space** as the folder changes: build output that is rebuilt and test files that are deleted stay in every snapshot taken before, and deleting them from the folder frees nothing while a session holds them. `agent-vm session usage` says what each folder's sessions hold and what discarding them frees (since 0.8.13); `agent-vm session discard --older-than 7` frees those that ended more than a week ago, and `agent-vm store sessions --discard-after 7` makes that happen on its own at the end of every session. Since 0.9.0, build output can be left out of the snapshot altogether ([Build output left out of the snapshot](#build-output-left-out-of-the-snapshot)).
 
 
 ### What is snapshotted, per folder
@@ -220,6 +220,14 @@ avm does not ask what to snapshot. It uses what the folder was last run with, sh
 - **When no list is shown** (`avm dev1 --shell`) and the folder's choice is not the whole folder, one line says so before anything is done: `Snapshot of ~/src: none, as remembered for this folder (--whole-snapshot, --git-snapshot or Tab in the list of boxes changes it)`. A run without a snapshot is never silent.
 - **A folder set to the git folders that has none:** avm says so and asks whether to go on without a snapshot, each time.
 - `avm list` shows the choice after the remembered box, and `avm list --json` has it as `remembered.snapshot`: `whole`, `git` or `none`; absent means the whole folder.
+
+### Build output left out of the snapshot
+
+Since 0.9.0, a whole snapshot leaves out what `agent-vm session exclusions` saved for the folder (AgentVM.app sets it in its exclusions window; `agent-vm session scan --project <folder>` lists what looks like build output, with sizes). avm has no option of its own for it: it takes the saved list, and the snapshot line says what was left out: `Snapshot of ~/src/app taken (session 20261125-101500-7c1e)`, then `left out of the snapshot: .build, node_modules; undo will not restore them`.
+
+- **What is left out is not reviewed for undo:** it is not in the list of changes, and no row can undo it. Rebuild it instead.
+- **What would run later is still seen.** The summary line says how many entries changed there and how many to review (`in what was left out, 1204 entries changed, which undo cannot restore; review: 1 high: agent-vm session report <id>`), and `agent-vm session report` lists those with a medium or high flag, judged as if the agent added them.
+- **The git folders only** (`--git-snapshot`) leave nothing out, whatever is saved.
 
 ### A snapshot of the git folders only
 
