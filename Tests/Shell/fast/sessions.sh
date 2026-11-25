@@ -398,3 +398,57 @@ test_a_discarded_session_keeps_its_report() {
     assert_status 1 || return 1
     assert_err_contains "discarded" || return 1
 }
+
+# Two sessions taken from one state hold what the project then deleted together, and nothing
+# each alone; a discard leaves it to the other, and the kept figures follow without measuring.
+test_usage_counts_what_sessions_hold_together() {
+    local _project="$SCRATCH/project"
+    make_project "$_project"
+    /bin/mkdir -p "$_project/Private"
+    /bin/dd if=/dev/urandom of="$_project/Private/big.img" bs=4096 count=256 2>/dev/null
+    local _status=$?
+    [ "$_status" -eq 0 ] || fail "could not write Private/big.img" || return 1
+    start_session "$_project" || return 1
+    local _first="$SESSION"
+    run_avm session end "$_first"
+    assert_status 0 || return 1
+    start_session "$_project" || return 1
+    local _second="$SESSION"
+    run_avm session end "$_second"
+    assert_status 0 || return 1
+    /bin/rm "$_project/Private/big.img"
+
+    run_avm session usage --json
+    assert_status 0 || return 1
+    assert_json totals.sessions 2 || return 1
+    assert_json totals.freedIfAllDiscardedBytes 1048576 || return 1
+    assert_json held.0.bytes 1048576 || return 1
+    assert_json held.1 "" || return 1
+    assert_json sessions.0.ownBytes 0 || return 1
+    assert_json sessions.1.ownBytes 0 || return 1
+    assert_json projects.0.freedBytes 1048576 || return 1
+
+    run_avm session usage
+    assert_status 0 || return 1
+    assert_out_contains "about 1 MB freed if its 2 ended and undone sessions are discarded" || return 1
+    assert_out_contains "$_first  ended      0 bytes its own, 1 MB shared with 1 other session" || return 1
+
+    run_avm session list --json
+    assert_json 0.usage.ownBytes 0 || return 1
+    run_avm session discard "$_first"
+    assert_status 0 || return 1
+    run_avm session list --json
+    assert_json 0.usage "" || return 1
+    assert_json 1.usage.ownBytes 1048576 || return 1
+
+    # A project whose only session is active has nothing to discard; --json writes no stderr.
+    local _other="$SCRATCH/other"
+    make_project "$_other"
+    start_session "$_other" || return 1
+    run_avm session usage
+    assert_status 0 || return 1
+    assert_out_contains "$_other: no ended or undone sessions to discard (1 active)" || return 1
+    run_avm session usage --json
+    assert_status 0 || return 1
+    assert_eq "$ERR" "" "stderr of session usage --json" || return 1
+}

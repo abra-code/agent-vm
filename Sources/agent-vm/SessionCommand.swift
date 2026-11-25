@@ -22,7 +22,7 @@ struct SessionCommand: ParsableCommand {
             State lives in $AGENT_VM_HOME (default ~/Library/Application Support/agent-vm); the \
             project must be on the same APFS volume.
             """,
-        subcommands: [Start.self, List.self, Report.self, End.self, Undo.self, Discard.self]
+        subcommands: [Start.self, List.self, Usage.self, Report.self, End.self, Undo.self, Discard.self]
     )
 
     struct Start: ParsableCommand {
@@ -77,7 +77,8 @@ struct SessionCommand: ParsableCommand {
                 Stderr.write("warning: \(problem)\n")
             }
             if options.json {
-                try Output.json(sessions.map(SessionOutput.init))
+                let usage = SessionUsage.cached(options.store)
+                try Output.json(sessions.map { SessionOutput($0, usage: usage) })
                 return
             }
             if sessions.isEmpty {
@@ -89,6 +90,95 @@ struct SessionCommand: ParsableCommand {
                 let state = record.state.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0)
                 print("\(record.id)  \(state)  \(Output.time(record.startedAt))  \(record.project)")
             }
+        }
+    }
+
+    struct Usage: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Measure what sessions take on disk, and what discarding them frees.",
+            discussion: """
+                A snapshot is a copy-on-write clone of the project: it costs nothing until the \
+                project's copy of a file changes or goes, and then the old data stays with the \
+                snapshot, often with several snapshots at once. So `du` overstates what sessions \
+                take, and a figure per session misleads: sessions taken from one state of a \
+                project each hold nothing of their own and, together, all the project has since \
+                deleted or rewritten. This measures, for each set of sessions, the data held by \
+                exactly those sessions and not by the project, and from it each project's figure \
+                (all its ended and undone sessions), each session's own (it alone) and the total.
+
+                The figures are what discarding frees once macOS has removed its local Time \
+                Machine snapshots, which keep deleted data for up to a day (sooner when space \
+                runs short). A copy of a file under another name (a file renamed in the project, \
+                a `cp -c` copy) is not seen and makes a figure too high. It takes about a second \
+                per 100,000 files in the snapshots, longer on a Mac with local snapshots.
+
+                The result is kept in the store: `session list --json` gives each session's \
+                figures from it (`usage`), and a discard updates it. With --json: `measuredAt`, \
+                `sessions` (each with `bytes` on disk and `ownBytes`), `held` (each set of \
+                sessions with the bytes only they hold: discarding a selection frees the sum of \
+                the entries whose sessions are all selected), `projects` (with `freedBytes`), \
+                `totals` and `notes`.
+                """)
+
+        @OptionGroup var options: StoreOptions
+
+        func run() throws {
+            // With --json nothing but the answer is written, as for `session start`.
+            var pacer = ProgressPacer()
+            let json = options.json
+            let usage = try SessionUsage.measureAndKeep(options.store) { met in
+                if !json && pacer.isDue() {
+                    Stderr.write("still measuring: \(met) files so far\n")
+                }
+            }
+            if json {
+                try Output.json(usage)
+                return
+            }
+            for line in Self.lines(usage) {
+                print(line)
+            }
+        }
+
+        static func size(_ bytes: Int64) -> String {
+            return StoreCommand.Logs.size(bytes)
+        }
+
+        /// The measurement for a person: the total, then each project, largest first, with its
+        /// sessions oldest first.
+        static func lines(_ usage: SessionUsage) -> [String] {
+            guard !usage.sessions.isEmpty else {
+                return ["No sessions to measure (discarded ones keep only their records)."] + usage.notes.map { "  note: \(Printable.line($0))" }
+            }
+            let totals = usage.totals
+            var lines = ["Sessions: \(totals.sessions), \(size(totals.bytes)) on disk as du counts it (data they share counted once for each); about \(size(totals.freedIfAllDiscardedBytes)) freed if every ended and undone one is discarded"]
+            for project in usage.projects {
+                let entries = usage.sessions.filter { $0.project == project.project }
+                var line = "  \(Printable.line(project.project)): about \(size(project.freedBytes)) freed if its \(project.sessions.count) ended and undone session\(project.sessions.count == 1 ? " is" : "s are") discarded"
+                if project.sessions.isEmpty {
+                    line = "  \(Printable.line(project.project)): no ended or undone sessions to discard (\(project.active) active)"
+                } else if project.active > 0 {
+                    line += " (\(project.active) active, not counted)"
+                }
+                lines.append(line)
+                for entry in entries {
+                    var row = "    \(entry.id)  \(entry.state.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0))  \(size(entry.ownBytes)) its own"
+                    let shared = usage.held.filter { $0.sessions.count > 1 && $0.sessions.contains(entry.id) }
+                    let bytes = shared.reduce(0) { $0 + $1.bytes }
+                    if bytes > 0 {
+                        let others = Set(shared.flatMap(\.sessions)).subtracting([entry.id]).count
+                        row += ", \(size(bytes)) shared with \(others) other session\(others == 1 ? "" : "s")"
+                    }
+                    row += " (\(size(entry.bytes)) on disk)"
+                    lines.append(row)
+                }
+            }
+            for note in usage.notes {
+                lines.append("  note: \(Printable.line(note))")
+            }
+            lines.append("Measured \(Output.time(usage.measuredAt)); figures count what is freed once macOS has removed its local Time Machine snapshots.")
+            lines.append("Discard with: agent-vm session discard <id>, or --older-than DAYS")
+            return lines
         }
     }
 
@@ -328,7 +418,7 @@ struct SessionCommand: ParsableCommand {
                 Stderr.write("warning: \(problem)\n")
             }
             if options.json {
-                try Output.json(outcome.discarded.map(SessionOutput.init))
+                try Output.json(outcome.discarded.map { SessionOutput($0) })
             } else if outcome.discarded.isEmpty {
                 print("No ended or undone sessions that old.")
             } else {

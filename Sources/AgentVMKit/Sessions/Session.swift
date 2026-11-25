@@ -76,24 +76,40 @@ public struct Session: Sendable {
 }
 
 /// A session as the command line prints it: the record's fields, plus `snapshotPath` while the
-/// snapshot exists. The path is not saved in session.json, where it would go stale if the store
-/// moved.
+/// snapshot exists, and `usage` when the session is in the last measurement (`session usage`).
+/// The path is not saved in session.json, where it would go stale if the store moved.
 public struct SessionOutput: Encodable, Sendable {
     public let record: SessionRecord
     public let snapshotPath: String?
+    public let usage: Usage?
 
-    public init(_ session: Session) {
+    /// What the last measurement found for this session.
+    public struct Usage: Encodable, Sendable {
+        /// Allocated bytes of its trees, shared or not.
+        public let bytes: Int64
+        /// What discarding it alone frees.
+        public let ownBytes: Int64
+        public let measuredAt: Date
+    }
+
+    public init(_ session: Session, usage measured: SessionUsage? = nil) {
         record = session.record
         snapshotPath = session.record.state == .discarded ? nil : session.snapshotPath
+        if session.record.state != .discarded, let measured, let entry = measured.sessions.first(where: { $0.id == session.id }) {
+            usage = Usage(bytes: entry.bytes, ownBytes: entry.ownBytes, measuredAt: measured.measuredAt)
+        } else {
+            usage = nil
+        }
     }
 
     enum Keys: String, CodingKey {
-        case snapshotPath
+        case snapshotPath, usage
     }
 
     public func encode(to encoder: Encoder) throws {
         try record.encode(to: encoder)
         var container = encoder.container(keyedBy: Keys.self)
         try container.encodeIfPresent(snapshotPath, forKey: .snapshotPath)
+        try container.encodeIfPresent(usage, forKey: .usage)
     }
 }
