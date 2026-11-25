@@ -3,7 +3,8 @@
 // `agent-vm status`: a quick summary of the store and of what runs. Every image with its state
 // and what it lacks, every box with its state (and, while it runs, its supervisor's process id,
 // the process that owns it, its shared project and how many programs run in it), and how many
-// virtual machines run on this Mac, and the jobs that run, wait, or ended in the last hour. It
+// virtual machines run on this Mac, the jobs that run, wait, or ended in the last hour, and the
+// sessions kept with what discarding them frees as `session usage` last measured it. It
 // asks Apple for nothing unless told to (--check-updates), measures nothing (`image info` and `box info` give the space on disk) and changes nothing:
 // unlike `box list` it runs no `box gc`, and unlike `job list` it removes no old job.
 
@@ -20,14 +21,19 @@ struct StatusCommand: AsyncParsableCommand {
             lacks) and per box (its state and image, and while it runs its supervisor's process \
             id, its owner, its project and how many programs run in it), then the jobs that \
             run or wait and those that ended in the last hour (`job list` has the rest), then \
-            how many virtual machines run on this Mac. It measures no disk and deletes \
+            how many virtual machines run on this Mac, and the sessions kept with what \
+            discarding them frees as `session usage` last measured it. It measures no disk and deletes \
             nothing. With --json: `images`, `boxes` and `jobs`, each entry as `image list \
             --json`, `box list --json` and `job list --json` give it (`jobsError` says why \
             when the jobs could not be listed, rather than `jobs` being taken for none), and \
             `runningVMs` (`count`, left out when processes cannot be listed, `limit`, the \
             macOS guests that can run at once, `linuxBoxes`, how many of `count` are your \
             running Linux boxes, and `linuxImages`, how many are Linux images being built or \
-            updated; the limit concerns neither). --check-updates asks Apple for the newest \
+            updated; the limit concerns neither), and `sessions` (how many are `active`, \
+            `ended`, `undone` and `discarded`, `unmeasured`, those the last `session usage` \
+            does not have, and from it `measuredAt`, `bytes` and `freedIfAllDiscardedBytes`, \
+            left out when it never ran; `sessions` itself is left out when the sessions \
+            cannot be listed). --check-updates asks Apple for the newest \
             macOS this Mac's virtual machines can run (the lookup of `image fetch-ipsw \
             --check`; it needs the internet) and keeps the answer in the store; from then on \
             `status` and `image list` name, without a network, each ready image that is \
@@ -53,6 +59,9 @@ struct StatusCommand: AsyncParsableCommand {
         /// The logs of deleted boxes (`store logs`): where they are, for how many days they are
         /// kept (0: not kept), how many there are and what they take on disk.
         var keptLogs: KeptLogs.Totals
+        /// Sessions by state, and the figures of the last `session usage` with the states
+        /// of now; absent when the sessions could not be listed.
+        var sessions: SessionUsage.Summary?
         /// The newest macOS for this Mac's virtual machines, as Apple last said; absent when
         /// it was never asked.
         var newestMacOS: NewestMacOS?
@@ -97,7 +106,17 @@ struct StatusCommand: AsyncParsableCommand {
             jobsError = "\(error)"
             jobProblems = ["cannot list the jobs: \(error)"]
         }
-        for problem in imageProblems + boxProblems + jobProblems {
+        // Sessions that cannot be listed leave the rest of the summary standing.
+        var sessions: SessionUsage.Summary?
+        var sessionProblems: [String] = []
+        do {
+            let listed: [Session]
+            (listed, sessionProblems) = try options.store.listWithProblems()
+            sessions = SessionUsage.summary(of: listed, usage: SessionUsage.cached(options.store))
+        } catch {
+            sessionProblems = ["cannot list the sessions: \(error)"]
+        }
+        for problem in imageProblems + boxProblems + jobProblems + sessionProblems {
             Stderr.write("warning: \(problem)\n")
         }
         // Never more Linux boxes than machines: a supervisor holds its box's lock a moment
@@ -113,6 +132,7 @@ struct StatusCommand: AsyncParsableCommand {
             jobsError: jobsError,
             runningVMs: .init(count: runningCount, limit: HostReport.macOSGuestLimit, linuxBoxes: linux.boxes, linuxImages: linux.images),
             keptLogs: KeptLogs(root: root).totals(),
+            sessions: sessions,
             newestMacOS: newest, newestMacOSError: newestError)
         if options.json {
             try Output.json(summary)
@@ -121,6 +141,33 @@ struct StatusCommand: AsyncParsableCommand {
         for line in Self.lines(summary) {
             print(line)
         }
+    }
+
+    /// One line on the sessions that are kept, or nil when there is none.
+    static func sessionsLine(_ sessions: SessionUsage.Summary?) -> String? {
+        guard let sessions else {
+            return nil
+        }
+        let kept = sessions.active + sessions.ended + sessions.undone
+        guard kept > 0 else {
+            return nil
+        }
+        var line = "Sessions: \(kept) kept"
+        if sessions.active > 0 {
+            line += " (\(sessions.active) active)"
+        }
+        // A measurement that has none of the kept sessions (all discarded since) says nothing
+        // about them: its 0 is not what they free.
+        if let freed = sessions.freedIfAllDiscardedBytes, let measuredAt = sessions.measuredAt, sessions.unmeasured < kept {
+            line += ", about \(StoreCommand.Logs.size(freed)) to free by discarding the ended and undone ones (measured \(Output.time(measuredAt))"
+            if sessions.unmeasured > 0 {
+                line += "; \(sessions.unmeasured) newer not measured"
+            }
+            line += "; agent-vm session usage)"
+        } else {
+            line += ", not measured (agent-vm session usage)"
+        }
+        return line
     }
 
     /// Finished jobs stay in the summary this long: a client polling it sees every job end.
@@ -213,6 +260,9 @@ struct StatusCommand: AsyncParsableCommand {
             lines.append("Virtual machines running on this Mac (any application): \(count)\(linuxNote); at most \(limit) macOS guests at once")
         } else {
             lines.append("Virtual machines running on this Mac: could not be counted; at most \(limit) macOS guests at once")
+        }
+        if let line = sessionsLine(summary.sessions) {
+            lines.append(line)
         }
         if summary.keptLogs.count > 0 {
             let kept = summary.keptLogs

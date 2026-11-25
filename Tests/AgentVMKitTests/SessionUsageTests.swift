@@ -243,6 +243,53 @@ import Testing
         #expect(SessionUsage.cached(scratch.store) == kept)
     }
 
+    /// What `status` shows: counts from the records, and the kept figures with the states of
+    /// now, without measuring.
+    @Test func theSummaryTakesTheStatesOfNow() throws {
+        let scratch = try Scratch()
+        try write(scratch, "Private/big.img", count: Self.megabyte)
+        let ended = try session(scratch)
+        let discarded = try session(scratch)
+        try scratch.store.discard(id: discarded)
+        let active = try scratch.store.start(project: scratch.project.path).id
+        try FileManager.default.removeItem(atPath: scratch.path("Private/big.img"))
+
+        let none = SessionUsage.summary(of: try scratch.store.list(), usage: nil)
+        #expect((none.active, none.ended, none.undone, none.discarded, none.unmeasured) == (1, 1, 0, 1, 2))
+        #expect(none.measuredAt == nil && none.bytes == nil && none.freedIfAllDiscardedBytes == nil)
+
+        let kept = try SessionUsage.measureAndKeep(scratch.store)
+        let before = SessionUsage.summary(of: try scratch.store.list(), usage: kept)
+        // The file is held by the ended and the active session together: not freeable yet.
+        #expect(before.freedIfAllDiscardedBytes == 0)
+        #expect(before.unmeasured == 0)
+        #expect(before.measuredAt == kept.measuredAt)
+
+        // Ended since the measurement: now it can be discarded, and the figure says so.
+        try scratch.store.end(id: active)
+        _ = try scratch.store.start(project: scratch.project.path)
+        let after = SessionUsage.summary(of: try scratch.store.list(), usage: SessionUsage.cached(scratch.store))
+        #expect((after.active, after.ended, after.discarded, after.unmeasured) == (1, 2, 1, 1))
+        #expect(after.freedIfAllDiscardedBytes == Int64(Self.megabyte))
+    }
+
+    /// An undo puts the snapshot's files back and keeps the agent's in a replaced tree: the
+    /// kept table no longer holds, and is removed until the next measurement.
+    @Test func anUndoRemovesTheKeptTable() throws {
+        let scratch = try Scratch()
+        try write(scratch, "data.bin", count: Self.megabyte)
+        let id = try scratch.store.start(project: scratch.project.path).id
+        try write(scratch, "data.bin", count: Self.megabyte / 4)
+        try scratch.store.end(id: id)
+        _ = try SessionUsage.measureAndKeep(scratch.store)
+        #expect(SessionUsage.cached(scratch.store) != nil)
+
+        try scratch.store.undo(id: id)
+        #expect(SessionUsage.cached(scratch.store) == nil)
+        let summary = SessionUsage.summary(of: try scratch.store.list(), usage: SessionUsage.cached(scratch.store))
+        #expect(summary.undone == 1 && summary.unmeasured == 1 && summary.measuredAt == nil)
+    }
+
     @Test func discardedSessionsAreLeftOut() throws {
         let scratch = try Scratch()
         try write(scratch, "file.bin", count: Self.block)

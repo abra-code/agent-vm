@@ -357,6 +357,8 @@ public struct SessionStore: Sendable {
                 }
                 let updated = Session(record: record, directory: current.directory)
                 try save(updated)
+                // The project and the session's trees changed: the measured table no longer holds.
+                SessionUsage.invalidate(in: self)
                 return UndoOutcome(session: updated, restore: restore)
             }
         }
@@ -504,6 +506,7 @@ public struct SessionStore: Sendable {
             }
             throw error
         }
+        SessionUsage.invalidate(in: self)
         return updated
     }
 

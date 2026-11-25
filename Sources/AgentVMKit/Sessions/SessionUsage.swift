@@ -230,6 +230,55 @@ public struct SessionUsage: Codable, Equatable, Sendable {
         return store.sessionsDirectory.appendingPathComponent(cacheName)
     }
 
+    /// Sessions at a glance, for `status`: how many there are in each state, from the records,
+    /// and the figures of the last measurement with the states of now (a session that ended
+    /// since counts as one that can be discarded). Nothing is measured.
+    public struct Summary: Encodable, Equatable, Sendable {
+        public var active = 0
+        public var ended = 0
+        public var undone = 0
+        public var discarded = 0
+        /// Sessions not discarded that the last measurement does not have (started since).
+        public var unmeasured = 0
+        /// Absent when nothing was ever measured, with the two figures below.
+        public var measuredAt: Date?
+        /// Allocated bytes of the measured sessions' trees (what `du` counts).
+        public var bytes: Int64?
+        /// What discarding every ended and undone measured session frees.
+        public var freedIfAllDiscardedBytes: Int64?
+    }
+
+    public static func summary(of sessions: [Session], usage: SessionUsage?) -> Summary {
+        var summary = Summary()
+        var states: [String: SessionRecord.State] = [:]
+        for session in sessions {
+            states[session.id] = session.record.state
+            switch session.record.state {
+            case .active: summary.active += 1
+            case .ended: summary.ended += 1
+            case .undone: summary.undone += 1
+            case .discarded: summary.discarded += 1
+            }
+        }
+        guard var usage else {
+            summary.unmeasured = sessions.count - summary.discarded
+            return summary
+        }
+        // Sessions gone or discarded since leave the table; the others take their state of now.
+        let gone = Set(usage.sessions.map(\.id).filter { states[$0] == nil || states[$0] == .discarded })
+        usage = usage.dropping(gone)
+        for index in usage.sessions.indices {
+            usage.sessions[index].state = states[usage.sessions[index].id] ?? usage.sessions[index].state
+        }
+        usage.summarize()
+        let measured = Set(usage.sessions.map(\.id))
+        summary.unmeasured = sessions.filter { $0.record.state != .discarded && !measured.contains($0.id) }.count
+        summary.measuredAt = usage.measuredAt
+        summary.bytes = usage.totals.bytes
+        summary.freedIfAllDiscardedBytes = usage.totals.freedIfAllDiscardedBytes
+        return summary
+    }
+
     /// The last measurement, or nil when there is none or it cannot be read.
     public static func cached(_ store: SessionStore) -> SessionUsage? {
         guard let data = try? Data(contentsOf: cacheURL(store)),
@@ -270,6 +319,13 @@ public struct SessionUsage: Codable, Equatable, Sendable {
         if (try? usage.dropping(ids).write(store)) == nil {
             try? FileManager.default.removeItem(at: cacheURL(store))
         }
+    }
+
+    /// After an undo, with the store's lock held: the project got the snapshot's files back and
+    /// the session a replaced tree, so the kept table may be wrong both ways. It is removed;
+    /// `status` then says the sessions are not measured, and `session usage` measures again.
+    static func invalidate(in store: SessionStore) {
+        try? FileManager.default.removeItem(at: cacheURL(store))
     }
 
     func write(_ store: SessionStore) throws {

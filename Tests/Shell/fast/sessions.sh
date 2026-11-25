@@ -452,3 +452,50 @@ test_usage_counts_what_sessions_hold_together() {
     assert_status 0 || return 1
     assert_eq "$ERR" "" "stderr of session usage --json" || return 1
 }
+
+# status counts the sessions and gives the last measurement's figures, measuring nothing.
+test_status_counts_sessions_and_gives_the_kept_figures() {
+    local _project="$SCRATCH/project"
+    make_project "$_project"
+    /bin/mkdir -p "$_project/Private"
+    /bin/dd if=/dev/urandom of="$_project/Private/big.img" bs=4096 count=256 2>/dev/null
+    local _status=$?
+    [ "$_status" -eq 0 ] || { fail "could not write Private/big.img"; return 1; }
+    start_session "$_project" || return 1
+    run_avm session end "$SESSION"
+    assert_status 0 || return 1
+    /bin/rm "$_project/Private/big.img"
+
+    run_avm status --json
+    assert_status 0 || return 1
+    assert_json sessions.ended 1 || return 1
+    assert_json sessions.active 0 || return 1
+    assert_json sessions.unmeasured 1 || return 1
+    assert_json sessions.measuredAt "" || return 1
+    run_avm status
+    assert_status 0 || return 1
+    assert_out_contains "Sessions: 1 kept, not measured (agent-vm session usage)" || return 1
+
+    run_avm session usage --json
+    assert_status 0 || return 1
+    run_avm status --json
+    assert_status 0 || return 1
+    assert_json sessions.unmeasured 0 || return 1
+    assert_json sessions.freedIfAllDiscardedBytes 1048576 || return 1
+    run_avm status
+    assert_out_contains "Sessions: 1 kept, about 1 MB to free by discarding the ended and undone ones (measured " || return 1
+
+    # A session started since is counted as not measured; once the measured one is discarded,
+    # the measurement has none of the kept sessions and says nothing about them.
+    local _measured="$SESSION"
+    start_session "$_project" || return 1
+    run_avm status
+    assert_status 0 || return 1
+    assert_out_contains "Sessions: 2 kept (1 active), about 1 MB to free by discarding the ended and undone ones (measured " || return 1
+    assert_out_contains "; 1 newer not measured; agent-vm session usage)" || return 1
+    run_avm session discard "$_measured"
+    assert_status 0 || return 1
+    run_avm status
+    assert_status 0 || return 1
+    assert_out_contains "Sessions: 1 kept (1 active), not measured (agent-vm session usage)" || return 1
+}
