@@ -244,6 +244,9 @@ public struct SessionUsage: Codable, Equatable, Sendable {
         public var measuredAt: Date?
         /// Allocated bytes of the measured sessions' trees (what `du` counts).
         public var bytes: Int64?
+        /// After how many days ended and undone sessions are discarded on their own (0: never;
+        /// `store sessions --discard-after`).
+        public var discardAfterDays = 0
         /// What discarding every ended and undone measured session frees.
         public var freedIfAllDiscardedBytes: Int64?
     }

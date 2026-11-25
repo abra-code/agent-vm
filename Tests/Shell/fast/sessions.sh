@@ -538,3 +538,33 @@ test_discard_takes_several_ids() {
     assert_json id "$_third" || return 1
     assert_json state discarded || return 1
 }
+
+# The store's expiry: shown and set by store sessions, in status, and applied by --expired.
+test_sessions_expire_only_when_the_store_says_so() {
+    run_avm store sessions --json
+    assert_status 0 || return 1
+    assert_json discardAfterDays 0 || return 1
+    run_avm session discard --expired
+    assert_status 0 || return 1
+    assert_out_contains "No expiry is set" || return 1
+    run_avm session discard --expired --older-than 1
+    assert_status 64 || return 1
+    run_avm store sessions --discard-after 4000
+    assert_status 64 || return 1
+
+    run_avm store sessions --discard-after 14
+    assert_status 0 || return 1
+    assert_out_contains "discarded 14 days after they end" || return 1
+    local _project="$SCRATCH/project"
+    make_project "$_project"
+    start_session "$_project" || return 1
+    run_avm session end "$SESSION"
+    assert_status 0 || return 1
+    run_avm status --json
+    assert_json sessions.discardAfterDays 14 || return 1
+    run_avm session discard --expired --json
+    assert_status 0 || return 1
+    assert_json 0 "" || return 1
+    run_avm session list --json
+    assert_json 0.state ended || return 1
+}

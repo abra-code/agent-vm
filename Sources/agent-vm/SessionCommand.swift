@@ -388,7 +388,9 @@ struct SessionCommand: ParsableCommand {
 
                 --older-than DAYS discards every ended or undone session that ended at least that \
                 many days ago (fractions allowed; 0 means all of them). Active sessions are never \
-                discarded by age.
+                discarded by age. --expired does the same for the days the store is set to \
+                (`store sessions --discard-after DAYS`), an undone session counting from its \
+                undo when that came later, and nothing when the store is set to none.
 
                 `session usage` says what discarding frees; a discard keeps its figures right.
                 """)
@@ -399,11 +401,14 @@ struct SessionCommand: ParsableCommand {
         @Option(name: .customLong("older-than"), help: ArgumentHelp("Discard every ended or undone session this old or older, instead of the ids given.", valueName: "days"))
         var olderThan: Double?
 
+        @Flag(name: .long, help: "Discard the sessions that expired by the store's setting (`store sessions --discard-after`).")
+        var expired = false
+
         @OptionGroup var options: StoreOptions
 
         func validate() throws {
-            guard ids.isEmpty != (olderThan == nil) else {
-                throw ValidationError("give either session ids or --older-than DAYS")
+            guard [!ids.isEmpty, olderThan != nil, expired].filter({ $0 }).count == 1 else {
+                throw ValidationError("give either session ids, --older-than DAYS or --expired")
             }
             if let olderThan, !(olderThan.isFinite && olderThan >= 0) {
                 throw ValidationError("--older-than takes a number of days, 0 or more")
@@ -416,7 +421,18 @@ struct SessionCommand: ParsableCommand {
             for id in ids where !unique.contains(id) {
                 unique.append(id)
             }
-            if let olderThan {
+            if expired {
+                let days = options.store.discardAfterDays
+                guard days > 0 else {
+                    if options.json {
+                        try Output.json([SessionOutput]())
+                    } else {
+                        print("No expiry is set: sessions are kept until they are discarded (agent-vm store sessions --discard-after DAYS).")
+                    }
+                    return
+                }
+                try discardOld(Double(days))
+            } else if let olderThan {
                 try discardOld(olderThan)
             } else if unique.count == 1 {
                 let session = try options.store.discard(id: unique[0])

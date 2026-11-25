@@ -198,6 +198,8 @@ public struct SessionStore: Sendable {
                 }
             }
         }
+        // An expiry the store asked for (SessionExpiry): the session just ended is too new.
+        _ = try? discardExpired()
         return ended
     }
 
@@ -554,15 +556,21 @@ public struct SessionStore: Sendable {
     /// (sessions from before `endedAt` existed count from their start). Active sessions are
     /// left alone, however old: an agent may still be working. One failure does not stop the
     /// others; each is returned with its reason. `unreadable` are the records that could not be
-    /// read, as `listWithProblems` reports them.
-    public func discard(olderThan age: TimeInterval, now: Date = Date()) throws -> (discarded: [Session], failures: [String], unreadable: [String]) {
+    /// read, as `listWithProblems` reports them. With `countingFromUndo`, an undone session
+    /// counts from its undo when that is later than its end (the expiry: what an undo just kept
+    /// of the agent's work is not taken away the next day).
+    public func discard(olderThan age: TimeInterval, now: Date = Date(), countingFromUndo: Bool = false) throws -> (discarded: [Session], failures: [String], unreadable: [String]) {
         let cutoff = now.addingTimeInterval(-age)
         let (sessions, unreadable) = try listWithProblems()
         var discarded: [Session] = []
         var failures: [String] = []
         for session in sessions {
             let record = session.record
-            guard record.state == .ended || record.state == .undone, (record.endedAt ?? record.startedAt) <= cutoff else {
+            var since = record.endedAt ?? record.startedAt
+            if countingFromUndo, let undone = record.undoneAt, undone > since {
+                since = undone
+            }
+            guard record.state == .ended || record.state == .undone, since <= cutoff else {
                 continue
             }
             do {

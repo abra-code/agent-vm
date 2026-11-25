@@ -31,7 +31,8 @@ struct StatusCommand: AsyncParsableCommand {
             running Linux boxes, and `linuxImages`, how many are Linux images being built or \
             updated; the limit concerns neither), and `sessions` (how many are `active`, \
             `ended`, `undone` and `discarded`, `unmeasured`, those the last `session usage` \
-            does not have, and from it `measuredAt`, `bytes` and `freedIfAllDiscardedBytes`, \
+            does not have, `discardAfterDays`, the store's expiry (0: none), and from the last \
+            measurement `measuredAt`, `bytes` and `freedIfAllDiscardedBytes`, \
             left out when it never ran; `sessions` itself is left out when the sessions \
             cannot be listed), and `restoreImages` (the macOS restore images kept for \
             `image create --ipsw`: `count`, `bytes`, what removing them frees, `partialBytes` \
@@ -119,6 +120,7 @@ struct StatusCommand: AsyncParsableCommand {
             let listed: [Session]
             (listed, sessionProblems) = try options.store.listWithProblems()
             sessions = SessionUsage.summary(of: listed, usage: SessionUsage.cached(options.store))
+            sessions?.discardAfterDays = options.store.discardAfterDays
         } catch {
             sessionProblems = ["cannot list the sessions: \(error)"]
         }
@@ -173,6 +175,9 @@ struct StatusCommand: AsyncParsableCommand {
             line += "; agent-vm session usage)"
         } else {
             line += ", not measured (agent-vm session usage)"
+        }
+        if sessions.discardAfterDays > 0 {
+            line += "; ended and undone ones are discarded \(sessions.discardAfterDays) day\(sessions.discardAfterDays == 1 ? "" : "s") after they end"
         }
         return line
     }

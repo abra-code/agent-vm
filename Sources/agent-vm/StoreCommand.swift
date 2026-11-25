@@ -12,7 +12,7 @@ struct StoreCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "store",
         abstract: "Look after the store as a whole.",
-        subcommands: [SecurePasswords.self, Logs.self]
+        subcommands: [SecurePasswords.self, Logs.self, Sessions.self]
     )
 
     struct SecurePasswords: ParsableCommand {
@@ -207,6 +207,55 @@ struct StoreCommand: ParsableCommand {
                 return "\((bytes + 500) / 1000) KB"
             }
             return Output.size(bytes)
+        }
+    }
+
+    struct Sessions: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Show or set after how many days ended sessions are discarded on their own.",
+            discussion: """
+                A session is kept for undo until it is discarded, and its snapshot can come to \
+                hold much of the disk (`session usage` says how much). With --discard-after DAYS, \
+                every session end (agent-vm, avm, Cadabra) discards the ended and undone \
+                sessions that ended that many days ago or earlier, an undone one counting from \
+                its undo when that came later (what an undo kept of the agent's work is not \
+                taken away the next day); an active one never. 0, the default, keeps them until \
+                they are discarded by hand. Setting it discards nothing yet: the next end of a \
+                session does, or `session discard --expired` at once. With --json: \
+                `discardAfterDays` and `directory`.
+                """)
+
+        @Option(name: .customLong("discard-after"), help: ArgumentHelp("Discard ended and undone sessions this many days after they end, from now on; 0: never (the default).", valueName: "days"))
+        var discardAfter: Int?
+
+        @OptionGroup var options: StoreOptions
+
+        func validate() throws {
+            if let discardAfter, !(0...SessionStore.maximumDiscardAfterDays).contains(discardAfter) {
+                throw ValidationError("--discard-after takes a number of days from 0 (never) to \(SessionStore.maximumDiscardAfterDays)")
+            }
+        }
+
+        struct Setting: Encodable {
+            var discardAfterDays: Int
+            var directory: String
+        }
+
+        func run() throws {
+            let store = options.store
+            if let discardAfter {
+                try store.setDiscardAfterDays(discardAfter)
+            }
+            let days = store.discardAfterDays
+            if options.json {
+                try Output.json(Setting(discardAfterDays: days, directory: store.sessionsDirectory.path))
+                return
+            }
+            if days == 0 {
+                print("Sessions are kept until they are discarded (agent-vm store sessions --discard-after DAYS discards them on their own)")
+            } else {
+                print("Ended and undone sessions are discarded \(days) day\(days == 1 ? "" : "s") after they end (agent-vm store sessions --discard-after 0 keeps them)")
+            }
         }
     }
 }
