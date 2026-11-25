@@ -621,3 +621,51 @@ test_exclusions_set_add_remove_clear() {
     assert_out_contains "No project leaves anything out" || return 1
     [ ! -e "$_project/.agent-vm" ] || fail "the project gained a file" || return 1
 }
+
+# A session that leaves build output out: start says so, the report neither lists nor compares
+# it, undo leaves it as the agent left it, and undo --path inside it and --whole-tree are refused.
+test_left_out_paths_are_not_reported_or_undone() {
+    local _project="$SCRATCH/project"
+    make_project "$_project"
+    /bin/mkdir -p "$_project/.build/debug"
+    printf 'object 1' > "$_project/.build/debug/app.o"
+    run_avm session exclusions --project "$_project" --add .build
+    assert_status 0 || return 1
+    run_avm session start --project "$_project" --exclude dist
+    assert_status 0 || return 1
+    assert_out_contains "left out of the snapshot: .build, dist; undo will not restore them" || return 1
+    run_avm session list --json
+    SESSION="$(json_value 0.id)"
+    assert_json 0.formatVersion 3 || return 1
+    assert_json 0.excluded.0 .build || return 1
+
+    printf 'object 2' > "$_project/.build/debug/app.o"
+    /bin/mkdir -p "$_project/dist"
+    printf 'bundle' > "$_project/dist/app.js"
+    printf 'changed\n' > "$_project/README.md"
+
+    run_avm session report "$SESSION"
+    assert_status 0 || return 1
+    assert_out_contains "left out of the snapshot, so not compared, and undo cannot restore them: .build, dist" || return 1
+    assert_out_contains "1 modified" || return 1
+    assert_not_contains "$OUT" "app.o" "stdout" || return 1
+
+    run_avm session undo "$SESSION" --path .build/debug/app.o
+    assert_status 1 || return 1
+    assert_err_contains "the snapshot left out .build" || return 1
+    run_avm session undo "$SESSION" --whole-tree
+    assert_status 1 || return 1
+    assert_err_contains "which the swap would take out of the project" || return 1
+    run_avm session undo "$SESSION"
+    assert_status 0 || return 1
+    assert_out_contains "left out of the snapshot, so not restored: .build, dist" || return 1
+    assert_eq "$(/bin/cat "$_project/README.md")" "hello" "README.md" || return 1
+    assert_eq "$(/bin/cat "$_project/.build/debug/app.o")" "object 2" ".build/debug/app.o" || return 1
+    assert_eq "$(/bin/cat "$_project/dist/app.js")" "bundle" "dist/app.js" || return 1
+
+    run_avm session start --project "$_project" --git-only --exclude dist
+    [ "$STATUS" -ne 0 ] || fail "--git-only with --exclude was accepted" || return 1
+    run_avm session start --project "$_project" --no-exclusions --json
+    assert_status 0 || return 1
+    assert_json formatVersion 1 || return 1
+}

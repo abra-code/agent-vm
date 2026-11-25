@@ -34,6 +34,18 @@ struct SessionCommand: ParsableCommand {
         @Flag(name: .customLong("git-only"), help: "Snapshot only the git folders (every .git under the project). Fast for a huge tree; working files are then neither reported nor undone.")
         var gitOnly = false
 
+        @Option(name: .long, help: "Leave this path (relative to the project) out of the snapshot too, this time (repeatable). Undo cannot restore what is left out.")
+        var exclude: [String] = []
+
+        @Flag(name: .customLong("no-exclusions"), help: "Do not leave out the project's saved exclusions (`session exclusions`) this time.")
+        var noExclusions = false
+
+        func validate() throws {
+            guard !(gitOnly && (!exclude.isEmpty || noExclusions)) else {
+                throw ValidationError("--git-only leaves nothing out: use --exclude and --no-exclusions without it")
+            }
+        }
+
         @OptionGroup var options: StoreOptions
 
         func run() throws {
@@ -42,11 +54,11 @@ struct SessionCommand: ParsableCommand {
             // With --json nothing but the answer is written; a program has its own way to wait.
             var pacer = ProgressPacer()
             let json = options.json
-            let session = try options.store.start(project: project, scope: gitOnly ? .gitFolders : nil) { met in
+            let session = try options.store.start(project: project, scope: gitOnly ? .gitFolders : nil, savedExclusions: !noExclusions, excluding: exclude, progress: { met in
                 if !json && pacer.isDue() {
                     Stderr.write("still copying: \(met) files and folders so far\n")
                 }
-            }
+            }, warn: { Stderr.write("warning: \($0)\n") })
             let elapsed = clock.now - began
             if options.json {
                 try Output.json(SessionOutput(session))
@@ -61,6 +73,9 @@ struct SessionCommand: ParsableCommand {
                 }
                 print("  put the git folders back with: agent-vm session undo \(session.id)")
             } else {
+                if let excluded = session.record.excluded {
+                    print("  left out of the snapshot: \(excluded.map { Printable.line($0) }.joined(separator: ", ")); undo will not restore them")
+                }
                 print("  undo everything with: agent-vm session undo \(session.id)")
             }
         }
@@ -425,6 +440,10 @@ struct SessionCommand: ParsableCommand {
                 A session started with --git-only puts back the git folders alone; working \
                 files stay as the agent left them (git can then restore tracked files from \
                 the last commit), and --whole-tree is refused.
+
+                What the snapshot left out (`session exclusions`, `session start --exclude`) is \
+                not restored: it stays as the agent left it, --path inside it is refused, and \
+                so is --whole-tree, which would take it out of the project.
                 """)
 
         @Argument(help: "The session id.")
@@ -488,6 +507,9 @@ struct SessionCommand: ParsableCommand {
                 if session.record.scope != nil {
                     lines.append("  working files are as the agent left them: the snapshot held the git folders only")
                 }
+                if let excluded = session.record.excluded {
+                    lines.append("  left out of the snapshot, so not restored: \(excluded.map { Printable.line($0) }.joined(separator: ", "))")
+                }
                 if let restore = outcome.restore {
                     lines.append("  \(restore.restored.count) changed entries put back")
                 } else {
@@ -503,7 +525,7 @@ struct SessionCommand: ParsableCommand {
                     lines.append("  \(Printable.line(path)): \(Printable.line(reason))")
                 }
                 lines.append("  \(restore.remaining) changes remain; the session can still be undone.")
-                if session.record.scope == nil {
+                if session.record.scope == nil && session.record.excluded == nil {
                     lines.append("  Retry, or swap the whole folder: agent-vm session undo \(session.id) --whole-tree")
                 } else {
                     lines.append("  Retry with: agent-vm session undo \(session.id)")

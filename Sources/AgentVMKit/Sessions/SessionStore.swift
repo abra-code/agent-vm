@@ -55,12 +55,20 @@ public struct SessionStore: Sendable {
     /// With `scope` `gitFolders` the snapshot holds only the entries named `.git` under the
     /// project and what is in them: fast for a huge tree, and the report and undo then cover
     /// those alone. A project without any is refused.
+    ///
+    /// A whole snapshot leaves out the project's saved exclusions (`session exclusions`) unless
+    /// `savedExclusions` is false, and the paths in `excluding` (relative to the project) as
+    /// well; the record names what was left out, and the report and undo leave it alone. A
+    /// saved list that cannot be read leaves nothing out, and `warn` is told why. A snapshot
+    /// of the git folders leaves nothing out.
     @discardableResult
-    public func start(project projectPath: String, scope: SessionRecord.Scope? = nil,
-                      progress: ((Int) throws -> Void)? = nil) throws -> Session {
+    public func start(project projectPath: String, scope: SessionRecord.Scope? = nil, savedExclusions: Bool = true,
+                      excluding: [String] = [],
+                      progress: ((Int) throws -> Void)? = nil, warn: ((String) -> Void)? = nil) throws -> Session {
         try StoreRoot.prepare(root)
         try FileSystem.makeDirectories(sessionsDirectory.path)
         let project = try validatedProject(projectPath)
+        let extra = try excluding.map(SessionExclusions.normalized)
         let projectInfo = try FileSystem.status(project)
         let storeInfo = try FileSystem.status(sessionsDirectory.path)
         guard projectInfo.st_dev == storeInfo.st_dev else {
@@ -75,6 +83,19 @@ public struct SessionStore: Sendable {
             let directory = sessionsDirectory.appendingPathComponent(id, isDirectory: true)
             try FileSystem.makeDirectory(directory.path)
 
+            var excluded: [String] = []
+            if scope == nil {
+                var paths = extra
+                if savedExclusions {
+                    do {
+                        paths += try exclusions().paths(for: project)
+                    } catch {
+                        warn?("\(error)")
+                    }
+                }
+                excluded = SessionExclusions.reduced(paths)
+            }
+
             // Taken BEFORE the clone: anything that changes from here on has a later ctime.
             let start = FileSystem.now()
             var unsearched: [String]?
@@ -82,7 +103,7 @@ public struct SessionStore: Sendable {
                 let snapshot = directory.appendingPathComponent(Self.snapshotName).path
                 switch scope {
                 case nil:
-                    try FileSystem.cloneTree(project, to: snapshot, progress: progress)
+                    try FileSystem.cloneTree(project, to: snapshot, excluding: Set(excluded), progress: progress)
                 case .gitFolders:
                     let entries = try FileSystem.cloneGitFolders(project, to: snapshot, progress: progress)
                     guard !entries.found.isEmpty else {
@@ -96,7 +117,7 @@ public struct SessionStore: Sendable {
             }
 
             let record = SessionRecord(
-                formatVersion: scope == nil ? 1 : SessionRecord.currentFormatVersion,
+                formatVersion: !excluded.isEmpty ? 3 : scope != nil ? 2 : 1,
                 id: id,
                 project: project,
                 projectDevice: Int64(projectInfo.st_dev),
@@ -108,7 +129,8 @@ public struct SessionStore: Sendable {
                 replacedTree: nil,
                 scope: scope,
                 unsearched: unsearched.map { Array($0.prefix(Self.unsearchedLimit)) },
-                unsearchedCount: unsearched?.count)
+                unsearchedCount: unsearched?.count,
+                excluded: excluded.isEmpty ? nil : excluded)
             let session = Session(record: record, directory: directory)
             do {
                 try save(session)
@@ -309,6 +331,11 @@ public struct SessionStore: Sendable {
                 throw AgentVMError.wrongSessionState(id: id, state: "a snapshot of the git folders only, which undo without --whole-tree puts back",
                                                      operation: "swap the whole project folder for the snapshot of")
             }
+            // The swap would take what the snapshot left out (build output, say) out of the project.
+            if mode == .wholeTree, let excluded = current.record.excluded, !excluded.isEmpty {
+                throw AgentVMError.wrongSessionState(id: id, state: "a snapshot that left out \(excluded.joined(separator: ", ")), which the swap would take out of the project; undo without --whole-tree puts back what changed",
+                                                     operation: "swap the whole project folder for the snapshot of")
+            }
             if mode == .wholeTree, let paths {
                 throw AgentVMError.invalidUndoPath(paths.first ?? "", reason: "a whole-tree undo restores everything")
             }
@@ -318,7 +345,15 @@ public struct SessionStore: Sendable {
             }
             let report = mode == .changedFiles ? try ChangeScanner.report(session: current) : nil
             // Paths are checked before anything moves.
-            let selected = try paths.map { try Self.undoSelection($0.map { try relativeUndoPath($0, project: current.record.project) }, in: report?.changes ?? [], exact: exactPaths) }
+            let selected = try paths.map { given in
+                let relative = try given.map { try relativeUndoPath($0, project: current.record.project) }
+                for path in relative {
+                    if let left = current.record.excluded?.first(where: { RelativePath.isWithin(path, $0) }) {
+                        throw AgentVMError.invalidUndoPath(path, reason: "the snapshot left out \(left), so it holds nothing to restore it from")
+                    }
+                }
+                return try Self.undoSelection(relative, in: report?.changes ?? [], exact: exactPaths)
+            }
             // A session undone while active (as avm undoes one) never ended, so no report was
             // saved: this is the last look at what the run changed, before it is put back.
             if savedReport(of: current) == nil {
@@ -336,7 +371,22 @@ public struct SessionStore: Sendable {
                                    restore: nil)
             case .changedFiles:
                 let changes = selected?.changes ?? report!.changes.filter { !$0.coveredByAncestor }
-                var restore = try ProjectRestorer.restore(session: current, changes: changes, replacedPath: replacedPath)
+                // A folder that cannot be read is put back as a whole (a "modified" folder): the
+                // project's copy is moved aside and the snapshot's put in its place. Holding a
+                // path the snapshot left out, that would take it out of the project, so the
+                // entry fails instead and the session stays undoable.
+                let excluded = current.record.excluded ?? []
+                var blocked: [String: String] = [:]
+                let restorable = changes.filter { change in
+                    guard change.kind == .modified, change.type == .directory,
+                          let left = excluded.first(where: { RelativePath.isWithin($0, change.path) }) else {
+                        return true
+                    }
+                    blocked[change.path] = "it cannot be read, so undo would replace it as a whole and take \(left), which the snapshot left out, out of the project; make it readable and undo again"
+                    return false
+                }
+                var restore = try ProjectRestorer.restore(session: current, changes: restorable, replacedPath: replacedPath)
+                restore.failed.merge(blocked) { first, _ in first }
                 // The project has already changed: a failed check must not abort before the
                 // record (and the replaced folder's name) is saved.
                 var nothingLeft = false

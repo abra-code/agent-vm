@@ -171,6 +171,9 @@ enum Output {
         if report.scope == .gitFolders {
             print("  the git folders only (every .git under the project): what else changed is not listed")
         }
+        if let excluded = report.excluded {
+            print("  left out of the snapshot, so not compared, and undo cannot restore them: \(excluded.map { Printable.line($0) }.joined(separator: ", "))")
+        }
         print("  since \(time(report.startedAt)): \(summary.added) added, \(summary.deleted) deleted, \(summary.modified) modified, \(summary.typeChanged) changed type, \(summary.metadata) permission changes")
         if summary.flaggedHigh + summary.flaggedMedium > 0 {
             print("  review first: \(summary.flaggedHigh) high, \(summary.flaggedMedium) medium")

@@ -28,8 +28,10 @@ public struct SessionRecord: Codable, Equatable, Sendable {
 
     /// Bumped on incompatible changes to this record. A record that an older agent-vm reads
     /// right keeps the older number: 2 is written only for a session with a `scope`, which an
-    /// agent-vm that knows only whole snapshots would report and undo wrongly.
-    public static let currentFormatVersion = 2
+    /// agent-vm that knows only whole snapshots would report and undo wrongly, and 3 only for
+    /// one with `excluded` paths, whose report would list everything in them as added and
+    /// whose undo would move them out of the project.
+    public static let currentFormatVersion = 3
 
     public var formatVersion: Int
     public var id: String
@@ -53,6 +55,10 @@ public struct SessionRecord: Codable, Equatable, Sendable {
     /// named; `unsearchedCount` is how many there were).
     public var unsearched: [String]?
     public var unsearchedCount: Int?
+    /// Paths (relative to the project) left out of the snapshot (`session exclusions`,
+    /// `session start --exclude`): the report and undo leave them alone, and undo cannot
+    /// restore them. Absent: nothing was left out.
+    public var excluded: [String]?
 
     public var startedAt: Date {
         return Date(timeIntervalSince1970: Double(startSeconds) + Double(startNanoseconds) / 1_000_000_000)

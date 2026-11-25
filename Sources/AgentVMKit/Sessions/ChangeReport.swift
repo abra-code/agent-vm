@@ -85,6 +85,9 @@ public struct ChangeReport: Codable, Sendable {
     /// part, and what else changed in the project is not here.
     public var scope: SessionRecord.Scope?
 
+    /// What the snapshot left out (relative paths): not reported, and undo cannot restore it.
+    public var excluded: [String]?
+
     public var isEmpty: Bool { changes.isEmpty }
 }
 
@@ -138,7 +141,10 @@ enum ChangeScanner {
         let record = session.record
         var warnings: [String] = []
         let gitOnly = record.scope == .gitFolders
-        var before = try walk(session.snapshotPath, warnings: &warnings)
+        // What the snapshot left out is in neither walk: it was never in the snapshot, and what
+        // the project holds there now is neither reported nor undone.
+        let excluded = Set(record.excluded ?? [])
+        var before = try walk(session.snapshotPath, warnings: &warnings, excluding: excluded)
         let after: [String: TreeEntryInfo]
         if gitOnly {
             // The snapshot also has the plain folders above its git folders.
@@ -149,7 +155,7 @@ enum ChangeScanner {
                 warnings.append("\(count) folder\(count == 1 ? "" : "s") could not be read when the snapshot was taken, so git folders inside \(count == 1 ? "it" : "them") are not in it: \(named)\(count > (record.unsearched ?? []).count ? ", ..." : "")")
             }
         } else {
-            after = try walk(record.project, warnings: &warnings)
+            after = try walk(record.project, warnings: &warnings, excluding: excluded)
         }
         let repositories = repositories(in: after)
         let nowSeconds = Int64(now.timeIntervalSince1970)
@@ -356,6 +362,7 @@ enum ChangeScanner {
         var report = ChangeReport(session: record.id, project: record.project, snapshotPath: session.snapshotPath, startedAt: record.startedAt, generatedAt: now,
                                   summary: summary, changes: changes, warnings: warnings)
         report.scope = record.scope
+        report.excluded = record.excluded
         return report
     }
 
@@ -464,14 +471,15 @@ enum ChangeScanner {
 
     /// Every entry under `root` keyed by path relative to it, with `prefix` before each key.
     /// Symlinks are not followed and the walk does not enter other mounted volumes.
-    static func walk(_ root: String, warnings: inout [String], prefix: String = "") throws -> [String: TreeEntryInfo] {
+    static func walk(_ root: String, warnings: inout [String], prefix: String = "", excluding: Set<String> = []) throws -> [String: TreeEntryInfo] {
         var rootUnreadable = false
-        return try walk(root, warnings: &warnings, prefix: prefix, rootUnreadable: &rootUnreadable)
+        return try walk(root, warnings: &warnings, prefix: prefix, excluding: excluding, rootUnreadable: &rootUnreadable)
     }
 
     /// The same, and sets `rootUnreadable` when `root` itself cannot be listed or does not let
-    /// its entries be examined (the walk records no entry for its root).
-    static func walk(_ root: String, warnings: inout [String], prefix: String, rootUnreadable: inout Bool) throws -> [String: TreeEntryInfo] {
+    /// its entries be examined (the walk records no entry for its root). An entry whose path is
+    /// in `excluding` is left out, and so is what is in it.
+    static func walk(_ root: String, warnings: inout [String], prefix: String, excluding: Set<String> = [], rootUnreadable: inout Bool) throws -> [String: TreeEntryInfo] {
         var entries: [String: TreeEntryInfo] = [:]
         guard let rootCopy = strdup(root) else {
             throw AgentVMError.system(operation: "walk \(root)", code: ENOMEM)
@@ -495,6 +503,10 @@ enum ChangeScanner {
                 continue
             }
             let relative = prefix + String(cString: entry.pointee.fts_path + prefixLength)
+            if !excluding.isEmpty, excluding.contains(relative) {
+                fts_set(tree, entry, FTS_SKIP)
+                continue
+            }
             guard info != FTS_NS, info != FTS_ERR, let status = entry.pointee.fts_statp?.pointee else {
                 warnings.append("\(relative) could not be examined: \(String(cString: strerror(entry.pointee.fts_errno)))")
                 // A folder that lists its entries but does not let them be examined (no search

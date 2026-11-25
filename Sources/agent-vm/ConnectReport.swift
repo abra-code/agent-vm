@@ -35,6 +35,9 @@ enum ConnectReport {
             line += "; review first: " + review.joined(separator: ", ")
         }
         var lines = [line]
+        if let excluded = report.excluded {
+            lines.append("  left out of the snapshot, so not compared, and undo cannot restore them: \(excluded.map { Printable.line($0) }.joined(separator: ", "))")
+        }
         for warning in report.warnings {
             lines.append("  warning: \(Printable.line(warning))")
         }
@@ -76,6 +79,9 @@ enum ConnectReport {
         let activity = SessionActivity.of(session, root: store.root).line(size: StoreCommand.Logs.size)
         if report.isEmpty && report.warnings.isEmpty {
             print(report.scope == .gitFolders ? "No changes in the git folders of \(project) (working files were not compared)." : "No changes in \(project).")
+            if let excluded = report.excluded {
+                print("  left out of the snapshot, so not compared: \(excluded.map { Printable.line($0) }.joined(separator: ", "))")
+            }
             if let activity {
                 print("  \(activity)")
             }

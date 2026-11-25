@@ -885,7 +885,7 @@ struct ConnectRunner {
     private func snapshot(_ project: String, gitOnly: Bool, store: SessionStore, terminal: Terminal) throws -> (Session?, Int32?) {
         var pacer = ProgressPacer()
         let (result, signal) = SignalHold.watched { hold in
-            try store.start(project: project, scope: gitOnly ? .gitFolders : nil) { met in
+            try store.start(project: project, scope: gitOnly ? .gitFolders : nil, progress: { met in
                 if let arrived = hold.arrived() {
                     // Removing what was copied takes a while too (10 s for 240000 entries).
                     print("  stopping; removing what was copied")
@@ -895,7 +895,9 @@ struct ConnectRunner {
                     let faster = gitOnly ? "; it is then remembered for this folder" : "; --git-snapshot copies only the git folders; either is then remembered for this folder"
                     print("  still copying \(Self.tilde(project)): \(met) files and folders so far (Control-C stops; --no-snapshot runs without a snapshot\(faster))")
                 }
-            }
+            }, warn: { warning in
+                print("  \(warning)")
+            })
         }
         switch result {
         case .success(let session):
@@ -906,6 +908,9 @@ struct ConnectRunner {
                 }
             } else {
                 print("Snapshot of \(Self.tilde(project)) taken (session \(session.id))")
+                if let excluded = session.record.excluded {
+                    print("  left out of the snapshot: \(excluded.map { Printable.line($0) }.joined(separator: ", ")); undo will not restore them")
+                }
             }
             if let signal {
                 ConnectReport.end(session, store: store, warn: warn)
