@@ -64,6 +64,12 @@ public struct ChangeReport: Codable, Sendable {
         public var metadata = 0
         public var flaggedHigh = 0
         public var flaggedMedium = 0
+        /// With paths left out of the snapshot: how many entries in them changed during the
+        /// session, and how many of those carry a high or a medium flag (`leftOutChanges`).
+        /// They cannot be undone, and are not in the counts above.
+        public var leftOutChanged: Int?
+        public var leftOutFlaggedHigh: Int?
+        public var leftOutFlaggedMedium: Int?
     }
 
     public let session: String
@@ -87,6 +93,12 @@ public struct ChangeReport: Codable, Sendable {
 
     /// What the snapshot left out (relative paths): not reported, and undo cannot restore it.
     public var excluded: [String]?
+
+    /// What changed during the session in the paths the snapshot left out and carries a
+    /// medium or high flag, judged as if the agent added it (the snapshot cannot tell), high
+    /// first, at most `ChangeScanner.leftOutListed`: to review, since none of it can be undone.
+    /// Absent when nothing was left out.
+    public var leftOutChanges: [Change]?
 
     public var isEmpty: Bool { changes.isEmpty }
 }
@@ -136,8 +148,13 @@ enum RelativePath {
 }
 
 enum ChangeScanner {
+    /// The most changes in left-out paths a report lists.
+    static let leftOutListed = 200
+
     /// Compares `snapshot` with `project` and produces the report for `session`.
-    static func report(session: Session, now: Date = Date()) throws -> ChangeReport {
+    /// `leftOut` false skips the walk of the paths the snapshot left out (`leftOutChanges`),
+    /// for a caller that only needs `changes` (undo).
+    static func report(session: Session, now: Date = Date(), leftOut: Bool = true) throws -> ChangeReport {
         let record = session.record
         var warnings: [String] = []
         let gitOnly = record.scope == .gitFolders
@@ -359,10 +376,84 @@ enum ChangeScanner {
             }
         }
 
+        // What changed in the left-out paths cannot be undone, but what would run later on the
+        // Mac (a script in node_modules/.bin, a binary in .build) should still be seen. An entry
+        // counts when it, or a folder holding it, changed during the session; it is judged as
+        // if the agent added it (the snapshot cannot tell), and listed when that gives it a
+        // medium or high flag: a rebuild changes thousands of entries, which would bury those.
+        var leftOutChanges: [Change] = []
+        if leftOut, !excluded.isEmpty {
+            summary.leftOutFlaggedHigh = 0
+            summary.leftOutFlaggedMedium = 0
+            var changedCount = 0
+            var unexamined = 0
+            for root in excluded.sorted() {
+                // A folder above it that is no longer a folder (a symlink, say) is reported
+                // above; following it would walk, and list, what is outside the project.
+                var above = root
+                var throughFolders = true
+                while let parent = RelativePath.parent(above) {
+                    above = parent
+                    if after[parent]?.type != .directory {
+                        throughFolders = false
+                        break
+                    }
+                }
+                var info = stat()
+                guard throughFolders, lstat(record.project + "/" + root, &info) == 0, let own = entryInfo(info, unreadable: false) else {
+                    continue
+                }
+                var entries = [root: own]
+                if own.type == .directory {
+                    var inside: [String] = []
+                    var rootUnreadable = false
+                    entries.merge(try walk(record.project + "/" + root, warnings: &inside, prefix: root + "/", rootUnreadable: &rootUnreadable)) { first, _ in first }
+                    // Folders that could not be listed hide what is in them.
+                    unexamined += inside.count + (rootUnreadable ? 1 : 0) + entries.values.filter(\.unreadable).count
+                }
+                for (path, entry) in entries {
+                    var changed = changedSinceStart(entry.changeSeconds, entry.changeNanoseconds) || insideChangedFolder(root)
+                        || (path != root && changedSinceStart(own.changeSeconds, own.changeNanoseconds))
+                    var current = path
+                    while !changed, let parent = RelativePath.parent(current), parent != root {
+                        current = parent
+                        if let folder = entries[parent], changedSinceStart(folder.changeSeconds, folder.changeNanoseconds) {
+                            changed = true
+                        }
+                    }
+                    guard changed else {
+                        continue
+                    }
+                    changedCount += 1
+                    let change = makeChange(repositories, path, .added, new: entry, old: nil,
+                                            target: entry.type == .symlink ? symlinkTarget(record.project, path) : nil)
+                    switch change.highestSeverity {
+                    case .high?: summary.leftOutFlaggedHigh = (summary.leftOutFlaggedHigh ?? 0) + 1
+                    case .medium?: summary.leftOutFlaggedMedium = (summary.leftOutFlaggedMedium ?? 0) + 1
+                    default: continue
+                    }
+                    leftOutChanges.append(change)
+                }
+            }
+            summary.leftOutChanged = changedCount
+            if unexamined > 0 {
+                warnings.append("\(unexamined) entr\(unexamined == 1 ? "y" : "ies") in what the snapshot left out could not be examined")
+            }
+            // High first; within a severity what runs (an executable, a setuid file, a link out of
+            // the project, a new hard link) before what only matches a path rule, which an
+            // install makes by the hundred; then by path. At most `leftOutListed`.
+            func rank(_ change: Change) -> Int {
+                return change.flags.contains { ["setuid", "symlink-escape", "executable", "hard-link"].contains($0.rule) } ? 1 : 0
+            }
+            leftOutChanges.sort { ($0.highestSeverity ?? .info, rank($0), $1.path) > ($1.highestSeverity ?? .info, rank($1), $0.path) }
+            leftOutChanges = Array(leftOutChanges.prefix(Self.leftOutListed))
+        }
+
         var report = ChangeReport(session: record.id, project: record.project, snapshotPath: session.snapshotPath, startedAt: record.startedAt, generatedAt: now,
                                   summary: summary, changes: changes, warnings: warnings)
         report.scope = record.scope
         report.excluded = record.excluded
+        report.leftOutChanges = leftOut && !excluded.isEmpty ? leftOutChanges : nil
         return report
     }
 

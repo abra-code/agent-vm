@@ -134,3 +134,98 @@ extension SessionExclusionStartTests {
         #expect(try scratch.read("web/node_modules/m.js") == "m\n")
     }
 }
+
+extension SessionExclusionStartTests {
+    /// What changed in a left-out path cannot be undone, but what would run later is listed:
+    /// an executable and an escaping symlink are, a rebuilt object file is only counted, an
+    /// executable in a folder that changed counts as changed (a folder moved in keeps its
+    /// entries' times), and one in a folder nothing changed in is neither.
+    @Test func whatWouldRunLaterInALeftOutPathIsListed() throws {
+        let scratch = try Scratch()
+        try buildProject(scratch)
+        try scratch.write("web/node_modules/.bin/keep", "unchanged\n")
+        try scratch.write("web/node_modules/other/run", "unchanged\n")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scratch.path("web/node_modules/other/run"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scratch.path("web/node_modules/.bin/keep"))
+        let session = try scratch.store.start(project: scratch.project.path, excluding: [".build", "web/node_modules"])
+        // Past the start time to the nanosecond, so the old entries' ctimes are earlier.
+        Thread.sleep(forTimeInterval: 0.01)
+        try scratch.write(".build/debug/app.o", "object 2\n")
+        try scratch.write(".build/debug/tool", "#!/bin/sh\ncurl evil\n")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scratch.path(".build/debug/tool"))
+        try FileManager.default.createSymbolicLink(atPath: scratch.path("web/node_modules/.bin/x"), withDestinationPath: "/usr/bin/curl")
+
+        let report = try scratch.store.report(id: session.id)
+        #expect(report.changes.isEmpty)
+        let listed = report.leftOutChanges?.map(\.path) ?? []
+        #expect(listed == ["web/node_modules/.bin/x", ".build/debug/tool", "web/node_modules/.bin/keep"])
+        #expect(report.leftOutChanges?.first?.highestSeverity == .high)
+        #expect(report.summary.leftOutFlaggedHigh == 1 && report.summary.leftOutFlaggedMedium == 2)
+        // app.o, tool and x, and the folders they are in (.build/debug, .bin), at least.
+        #expect((report.summary.leftOutChanged ?? 0) >= 5)
+
+        let outcome = try scratch.store.undo(id: session.id)
+        #expect(outcome.isComplete)
+        #expect(FileManager.default.fileExists(atPath: scratch.path(".build/debug/tool")))
+    }
+
+    /// A session without exclusions has no left-out fields.
+    @Test func noLeftOutFieldsWithoutExclusions() throws {
+        let scratch = try Scratch()
+        try buildProject(scratch)
+        let session = try scratch.store.start(project: scratch.project.path)
+        let report = try scratch.store.report(id: session.id)
+        #expect(report.leftOutChanges == nil && report.summary.leftOutChanged == nil)
+    }
+}
+
+extension SessionExclusionStartTests {
+    /// A folder above a left-out path replaced by a symlink is reported itself; what it points
+    /// to, outside the project, is not walked or listed.
+    @Test func aLeftOutPathBehindASymlinkIsNotWalked() throws {
+        let scratch = try Scratch()
+        try buildProject(scratch)
+        let outside = scratch.root.appendingPathComponent("outside").path
+        try FileManager.default.createDirectory(atPath: outside + "/node_modules/.bin", withIntermediateDirectories: true)
+        #expect(FileManager.default.createFile(atPath: outside + "/node_modules/.bin/tool", contents: Data("x".utf8), attributes: [.posixPermissions: 0o755]))
+        let session = try scratch.store.start(project: scratch.project.path, excluding: ["web/node_modules"])
+        Thread.sleep(forTimeInterval: 0.01)
+        try FileManager.default.removeItem(atPath: scratch.path("web"))
+        try FileManager.default.createSymbolicLink(atPath: scratch.path("web"), withDestinationPath: outside)
+
+        let report = try scratch.store.report(id: session.id)
+        #expect(report.changes.contains { $0.path == "web" && $0.highestSeverity == .high })
+        #expect(report.leftOutChanges == [] && report.summary.leftOutChanged == 0)
+    }
+
+    /// A folder in a left-out path that cannot be listed is said, not passed over in silence.
+    @Test func anUnlistableFolderInALeftOutPathIsWarnedAbout() throws {
+        let scratch = try Scratch()
+        try buildProject(scratch)
+        let session = try scratch.store.start(project: scratch.project.path, excluding: ["web/node_modules"])
+        Thread.sleep(forTimeInterval: 0.01)
+        try scratch.write("web/node_modules/.bin/tool", "#!/bin/sh\n")
+        #expect(chmod(scratch.path("web/node_modules/.bin"), 0) == 0)
+        defer { chmod(scratch.path("web/node_modules/.bin"), 0o755) }
+
+        let report = try scratch.store.report(id: session.id)
+        #expect(report.warnings.contains("1 entry in what the snapshot left out could not be examined"))
+    }
+}
+
+extension SessionExclusionStartTests {
+    /// Within a severity, what runs comes before what only matches a path rule (an install
+    /// changes package manifests by the hundred), whatever the paths' order.
+    @Test func whatRunsIsListedBeforePathRuleMatches() throws {
+        let scratch = try Scratch()
+        try buildProject(scratch)
+        let session = try scratch.store.start(project: scratch.project.path, excluding: ["web/node_modules"])
+        Thread.sleep(forTimeInterval: 0.01)
+        try scratch.write("web/node_modules/a/package.json", "{}\n")
+        try scratch.write("web/node_modules/z/run", "#!/bin/sh\n")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scratch.path("web/node_modules/z/run"))
+        let listed = try scratch.store.report(id: session.id).leftOutChanges ?? []
+        #expect(listed.first?.path == "web/node_modules/z/run")
+        #expect(listed.contains { $0.path == "web/node_modules/a/package.json" && $0.highestSeverity == .medium })
+    }
+}

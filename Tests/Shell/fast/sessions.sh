@@ -669,3 +669,22 @@ test_left_out_paths_are_not_reported_or_undone() {
     assert_status 0 || return 1
     assert_json formatVersion 1 || return 1
 }
+
+# What changed in a left-out path cannot be undone, but what would run later is listed, and
+# counts for --fail-on.
+test_left_out_changes_are_listed_for_review() {
+    local _project="$SCRATCH/project"
+    make_project "$_project"
+    /bin/mkdir -p "$_project/node_modules/.bin"
+    run_avm session start --project "$_project" --exclude node_modules --json
+    assert_status 0 || return 1
+    SESSION="$(json_value id)"
+    /bin/ln -s /usr/bin/curl "$_project/node_modules/.bin/fetch"
+    run_avm session report "$SESSION"
+    assert_status 0 || return 1
+    assert_out_contains "review: 1 high" || return 1
+    assert_out_contains "Changed in what the snapshot left out, which undo cannot restore:" || return 1
+    assert_out_contains "HIGH   C node_modules/.bin/fetch -> /usr/bin/curl" || return 1
+    run_avm session report "$SESSION" --fail-on high
+    assert_status 2 || return 1
+}

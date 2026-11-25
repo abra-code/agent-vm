@@ -38,6 +38,9 @@ enum ConnectReport {
         if let excluded = report.excluded {
             lines.append("  left out of the snapshot, so not compared, and undo cannot restore them: \(excluded.map { Printable.line($0) }.joined(separator: ", "))")
         }
+        if let changed = report.summary.leftOutChanged, changed > 0 {
+            lines.append("  \(Output.leftOutLine(report.summary, changed)): agent-vm session report \(report.session)")
+        }
         for warning in report.warnings {
             lines.append("  warning: \(Printable.line(warning))")
         }
@@ -81,6 +84,9 @@ enum ConnectReport {
             print(report.scope == .gitFolders ? "No changes in the git folders of \(project) (working files were not compared)." : "No changes in \(project).")
             if let excluded = report.excluded {
                 print("  left out of the snapshot, so not compared: \(excluded.map { Printable.line($0) }.joined(separator: ", "))")
+            }
+            if let changed = report.summary.leftOutChanged, changed > 0 {
+                print("  \(Output.leftOutLine(report.summary, changed))")
             }
             if let activity {
                 print("  \(activity)")

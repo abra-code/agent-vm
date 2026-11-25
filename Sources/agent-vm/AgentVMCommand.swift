@@ -174,6 +174,9 @@ enum Output {
         if let excluded = report.excluded {
             print("  left out of the snapshot, so not compared, and undo cannot restore them: \(excluded.map { Printable.line($0) }.joined(separator: ", "))")
         }
+        if let changed = report.summary.leftOutChanged, changed > 0 {
+            print("  \(leftOutLine(report.summary, changed))")
+        }
         print("  since \(time(report.startedAt)): \(summary.added) added, \(summary.deleted) deleted, \(summary.modified) modified, \(summary.typeChanged) changed type, \(summary.metadata) permission changes")
         if summary.flaggedHigh + summary.flaggedMedium > 0 {
             print("  review first: \(summary.flaggedHigh) high, \(summary.flaggedMedium) medium")
@@ -183,18 +186,30 @@ enum Output {
         }
         if report.isEmpty {
             print("  no changes")
-            return
+        } else {
+            print("")
+            for change in report.changes {
+                for line in changeLines(change) {
+                    print(line)
+                }
+            }
         }
-        print("")
-        for change in report.changes {
-            for line in changeLines(change) {
-                print(line)
+        if let leftOut = report.leftOutChanges, !leftOut.isEmpty {
+            let total = (report.summary.leftOutFlaggedHigh ?? 0) + (report.summary.leftOutFlaggedMedium ?? 0)
+            print("")
+            print("Changed in what the snapshot left out, which undo cannot restore\(leftOut.count < total ? " (the first \(leftOut.count) of \(total))" : ""):")
+            for change in leftOut {
+                for line in changeLines(change, mark: "C") {
+                    print(line)
+                }
             }
         }
     }
 
     /// One change as the report lists it: its line, then a line for each flag's reason.
-    static func changeLines(_ change: Change) -> [String] {
+    /// `mark` replaces the letter of the kind of change ("C" for a change in a left-out path,
+    /// whose kind the snapshot cannot tell).
+    static func changeLines(_ change: Change, mark: String? = nil) -> [String] {
         let marks: [ChangeKind: String] = [.added: "A", .deleted: "D", .modified: "M", .typeChanged: "T", .metadata: "P"]
         let severity: String
         switch change.highestSeverity {
@@ -204,7 +219,7 @@ enum Output {
         }
         // The names are the agent's: shown so that none can start a line of its own, erase the
         // lines above it or act on the terminal.
-        var line = "\(severity) \(marks[change.kind] ?? "?") \(Printable.line(change.path))"
+        var line = "\(severity) \(mark ?? marks[change.kind] ?? "?") \(Printable.line(change.path))"
         if change.type == .directory, change.kind != .metadata {
             line += "/"
         }
@@ -218,6 +233,22 @@ enum Output {
             line += " (inside a changed folder)"
         }
         return [line] + change.flags.filter { $0.severity != .info }.map { "         \(Printable.line($0.reason))" }
+    }
+
+    /// What changed in the paths the snapshot left out, in one line (`session report`, avm).
+    static func leftOutLine(_ summary: ChangeReport.Summary, _ changed: Int) -> String {
+        var line = "in what was left out, \(changed) entr\(changed == 1 ? "y" : "ies") changed, which undo cannot restore"
+        var review: [String] = []
+        if let high = summary.leftOutFlaggedHigh, high > 0 {
+            review.append("\(high) high")
+        }
+        if let medium = summary.leftOutFlaggedMedium, medium > 0 {
+            review.append("\(medium) medium")
+        }
+        if !review.isEmpty {
+            line += "; review: " + review.joined(separator: ", ")
+        }
+        return line
     }
 
     /// Bytes for a person, in decimal units as Finder shows them: "36.1 GB", "310 MB".

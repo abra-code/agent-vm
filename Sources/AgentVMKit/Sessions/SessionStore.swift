@@ -343,7 +343,8 @@ public struct SessionStore: Sendable {
             if let paths, paths.isEmpty {
                 throw AgentVMError.invalidUndoPath("", reason: "no paths given; undo without paths restores everything")
             }
-            let report = mode == .changedFiles ? try ChangeScanner.report(session: current) : nil
+            // Saved below when no report was saved yet: then with what changed in left-out paths.
+            let report = mode == .changedFiles ? try ChangeScanner.report(session: current, leftOut: savedReport(of: current) == nil) : nil
             // Paths are checked before anything moves.
             let selected = try paths.map { given in
                 let relative = try given.map { try relativeUndoPath($0, project: current.record.project) }
@@ -391,7 +392,7 @@ public struct SessionStore: Sendable {
                 // record (and the replaced folder's name) is saved.
                 var nothingLeft = false
                 do {
-                    let left = try ChangeScanner.report(session: current).changes.filter { !$0.coveredByAncestor }
+                    let left = try ChangeScanner.report(session: current, leftOut: false).changes.filter { !$0.coveredByAncestor }
                     nothingLeft = left.isEmpty
                     // For a selection, what is left of it.
                     restore.remaining = selected.map { selection in left.filter { selection.includes($0.path) }.count } ?? left.count

@@ -380,13 +380,13 @@ struct SessionCommand: ParsableCommand {
                 network of the boxes they ran in over the session's time, by host, the host \
                 most was sent to first. The network is the box's: what else ran in the same \
                 box meanwhile is counted too. With --json: boxes, programs, network and \
-                activityNotes beside the report's keys.
+                activityNotes beside the report's keys. A session whose snapshot left paths out (`session exclusions`) lists, after the changes and under `leftOutChanges`, what changed in them during the session and carries a medium or high flag, judged as if the agent added it, since none of it can be undone.
                 """)
 
         @Argument(help: "The session id.")
         var id: String
 
-        @Option(name: .long, help: "Exit with status 2 if any change is flagged at this severity or above (high or medium).")
+        @Option(name: .long, help: "Exit with status 2 if any change is flagged at this severity or above (high or medium), in what the snapshot left out too.")
         var failOn: RiskFlag.Severity?
 
         @OptionGroup var options: StoreOptions
@@ -419,7 +419,7 @@ struct SessionCommand: ParsableCommand {
                 Output.printReport(report)
                 Output.printActivity(activity)
             }
-            if let failOn, report.changes.contains(where: { ($0.highestSeverity ?? .info) >= failOn }) {
+            if let failOn, (report.changes + (report.leftOutChanges ?? [])).contains(where: { ($0.highestSeverity ?? .info) >= failOn }) {
                 throw ExitCode(2)
             }
         }
