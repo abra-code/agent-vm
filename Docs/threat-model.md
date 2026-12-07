@@ -116,6 +116,7 @@ AgentVM does not try to protect programs in a box from each other. Two things ar
 - The store is a folder only you can open, checked on every write; one owned by someone else is refused. Control sockets are private and the peer's user is checked on every connection. Jobs are recognized by a lock, not by a process number. No way was found for another local user to read the store, reach a control socket or signal a supervisor or a job.
 - On a volume mounted with ownership ignored (the default for external volumes), permissions keep nobody out. `agent-vm doctor` warns.
 - A program running as you is outside this model: it can run `agent-vm exec --user root` in any box, read the disk images, edit the store, change the files beside `agent-vm`, and set the environment variables AgentVM reads. Run agents you do not trust in a box, not next to one.
+- That includes a program that is itself sandboxed. A box's `control.sock` checks only which user connects, so letting a sandboxed program connect to it (for example by adding the socket to its sandbox's allow list) gives that program what the socket offers: root in that box, every secret handed to that box, typing into it, and sharing into it any folder the share rules allow, which is most of your home folder. Allowing a socket is allowing all of that; there is no smaller socket yet.
 - A `session` without a box (snapshot, report and undo around an agent that runs directly on your Mac) contains nothing. It gives you the report and the undo.
 
 ## Building images
