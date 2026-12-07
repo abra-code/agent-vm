@@ -147,6 +147,20 @@ public enum ProjectShare {
             first = (folder as NSString).lastPathComponent
             folder = (folder as NSString).deletingLastPathComponent
         }
+        // The walk above goes by name. Check the same two rules by where the folder is on its
+        // volume as well, as the system-folder rules below do, so no other name for a folder
+        // inside ~/Library or a hidden home folder gets past them.
+        if let place = FileSystem.physicalPath(project), let homePlace = FileSystem.physicalPath(home),
+           SessionStore.isInside(place.lowercased(), homePlace.lowercased()) {
+            let inside = String(place.dropFirst(homePlace.count + 1))
+            let top = inside.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
+            if top.lowercased() == "library" || top.hasPrefix(".") {
+                throw AgentVMError.unsuitableProject(path: project, reason: "it is inside ~/\(top), which holds keys and application data; share a project folder")
+            }
+            if !readOnly, homeProgramFolders.contains(top.lowercased()) {
+                throw AgentVMError.unsuitableProject(path: project, reason: Self.programsReason("~/\(top)"))
+            }
+        }
         if let system = systemFolder(of: project, among: neverShared) {
             throw AgentVMError.unsuitableProject(path: project, reason: "it is in \(system), which is not shared even read only: \(system == "/dev" ? "it holds this Mac's devices" : "it holds crashed programs' memory")")
         }

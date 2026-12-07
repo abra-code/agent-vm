@@ -77,6 +77,33 @@ import Testing
         #expect(throws: AgentVMError.self) { try scratch.store.start(project: inside.path) }
     }
 
+    /// A folder named by its identity (/.vol/<volume>/<file>) has no parents to check the
+    /// rules against, so it is refused whatever folder it names; the same folder by its
+    /// ordinary path is accepted.
+    @Test func identityPathIsRefused() throws {
+        let scratch = try Scratch()
+        try scratch.populate()
+        var info = stat()
+        #expect(stat(scratch.project.path, &info) == 0)
+        let identityPath = "/.vol/\(UInt32(bitPattern: info.st_dev))/\(info.st_ino)"
+        // Refused by this rule, not by realpath failing on the name (as libc's does today).
+        do {
+            _ = try scratch.store.validatedProject(identityPath)
+            Issue.record("\(identityPath) was accepted")
+        } catch let AgentVMError.unsuitableProject(_, reason) {
+            #expect(reason.contains("(/.vol)"), "\(reason)")
+        }
+        do {
+            _ = try ProjectShare.validated(identityPath, storeRoot: scratch.store.root, readOnly: true)
+            Issue.record("\(identityPath) was accepted for sharing")
+        } catch let AgentVMError.unsuitableProject(_, reason) {
+            #expect(reason.contains("(/.vol)"), "\(reason)")
+        }
+        #expect(SessionStore.isIdentityPath("/.VOL/1/2"))
+        #expect(!SessionStore.isIdentityPath("/Users/me/.volume"))
+        #expect(try scratch.store.validatedProject(scratch.project.path).isEmpty == false)
+    }
+
     // MARK: - undo
 
     @Test func undoRestoresTheExactTreeAndKeepsWhatWasReplaced() throws {

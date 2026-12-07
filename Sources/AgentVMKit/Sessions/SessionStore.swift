@@ -645,6 +645,13 @@ public struct SessionStore: Sendable {
     /// overlap the agent-vm store.
     public func validatedProject(_ path: String) throws -> String {
         let expanded = (path as NSString).expandingTildeInPath
+        // A path that names a folder by its identity on its volume (/.vol/<volume>/<file>)
+        // has only /.vol and / above it, so the rules below that walk up a path could not
+        // see what the folder is inside. Nobody needs it for a project: name the folder.
+        // Checked before realpath, which may or may not resolve such a name, and after it.
+        if Self.isIdentityPath(expanded) {
+            throw AgentVMError.unsuitableProject(path: expanded, reason: "it names a folder by its identity (/.vol); give its path instead")
+        }
         let project: String
         do {
             project = try FileSystem.canonicalPath(expanded)
@@ -656,6 +663,9 @@ public struct SessionStore: Sendable {
         }
         guard project != "/" else {
             throw AgentVMError.unsuitableProject(path: project, reason: "the whole disk cannot be a project")
+        }
+        if Self.isIdentityPath(project) {
+            throw AgentVMError.unsuitableProject(path: project, reason: "it names a folder by its identity (/.vol); give its path instead")
         }
         // By identity, walking up from the home folder: an alias path for the home folder or a
         // folder above it (/System/Volumes/Data/Users/<me>) must not pass.
@@ -690,8 +700,10 @@ public struct SessionStore: Sendable {
         if let storeID = FileSystem.identity(store), Self.isAtOrAbove(storeID, project) || Self.isAtOrAbove(projectID, store) {
             throw AgentVMError.unsuitableProject(path: project, reason: "it overlaps the agent-vm store \(store)")
         }
-        // And a store that the volume's own folder holds, as above for the home folder.
-        if let projectPlace, let storePlace = FileSystem.physicalPath(store), Self.isInside(storePlace, projectPlace) {
+        // And a store that the volume's own folder holds, as above for the home folder; or a
+        // project inside the store by that name.
+        if let projectPlace, let storePlace = FileSystem.physicalPath(store),
+           Self.isInside(storePlace, projectPlace) || storePlace == projectPlace || Self.isInside(projectPlace, storePlace) {
             throw AgentVMError.unsuitableProject(path: project, reason: "it overlaps the agent-vm store \(store)")
         }
         return project
@@ -710,6 +722,12 @@ public struct SessionStore: Sendable {
             }
             ancestor = (ancestor as NSString).deletingLastPathComponent
         }
+    }
+
+    /// True for a path that names a file by its identity (/.vol/<volume>/<file>), in any case.
+    static func isIdentityPath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower == "/.vol" || lower.hasPrefix("/.vol/")
     }
 
     /// True when `path` is strictly inside `folder` (both canonical).
