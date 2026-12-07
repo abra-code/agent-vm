@@ -362,7 +362,10 @@ public final class GuestSend: @unchecked Sendable {
         var total: Int64 = 0
         for case let item as URL in items {
             if let values = try? item.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true {
-                total += Int64(values.fileSize ?? 0)
+                // Checked: two sparse files near the largest file size would overflow a plain +,
+                // which traps and stops the box. Past the limit the answer is simply "huge".
+                let (sum, overflow) = total.addingReportingOverflow(Int64(values.fileSize ?? 0))
+                total = overflow ? Int64.max : sum
             }
         }
         return total

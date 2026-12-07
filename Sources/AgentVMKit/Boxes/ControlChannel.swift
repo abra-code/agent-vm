@@ -443,11 +443,20 @@ public final class ControlServer: @unchecked Sendable {
             }
             Darwin.close(connection)
         }
+        // A connection that never completes its first request would hold a thread for good.
+        // The limit covers only that first request: afterwards a client (exec) may keep the
+        // connection open, idle, for as long as its lent guest connection is in use.
+        ControlClient.setReceiveTimeout(connection, seconds: ControlClient.firstRequestTimeout)
+        var awaitingFirstRequest = true
         while true {
             let request: ControlRequest
             do {
                 guard let (received, stray) = try ControlChannel.receive(ControlRequest.self, from: connection) else {
                     return
+                }
+                if awaitingFirstRequest {
+                    ControlClient.setReceiveTimeout(connection, seconds: 0)  // 0: no limit
+                    awaitingFirstRequest = false
                 }
                 if let stray {
                     Darwin.close(stray)
@@ -593,6 +602,9 @@ public enum ControlClient {
             throw error
         }
     }
+
+    /// Seconds a new control connection has to send its first complete request.
+    static let firstRequestTimeout = 60
 
     static func setReceiveTimeout(_ socket: Int32, seconds: Int) {
         var timeout = timeval(tv_sec: seconds, tv_usec: 0)
