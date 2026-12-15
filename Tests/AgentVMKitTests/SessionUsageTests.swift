@@ -248,7 +248,7 @@ import Testing
     @Test func theSummaryTakesTheStatesOfNow() throws {
         let scratch = try Scratch()
         try write(scratch, "Private/big.img", count: Self.megabyte)
-        let ended = try session(scratch)
+        _ = try session(scratch)   // ended: counted in the summary below
         let discarded = try session(scratch)
         try scratch.store.discard(id: discarded)
         let active = try scratch.store.start(project: scratch.project.path).id

@@ -997,7 +997,7 @@ import Testing
         #expect(lchmod(copy, 0o700) == 0)
         var target = [CChar](repeating: 0, count: 64)
         #expect(readlink(copy, &target, target.count - 1) == 9)
-        #expect(String(cString: target) == "README.md")
+        #expect(String(decoding: target.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "README.md")
     }
 
     /// Opening a FIFO waits for a writer, even an open made only to change its ACL: without

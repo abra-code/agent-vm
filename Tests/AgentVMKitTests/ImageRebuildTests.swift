@@ -231,7 +231,7 @@ import Testing
     @MainActor
     @Test func aLinuxImageWantsLinuxOrFrom() throws {
         let scratch = try Scratch()
-        let store = try ImageStore(root: scratch.root.appendingPathComponent("store"))
+        let store = ImageStore(root: scratch.root.appendingPathComponent("store"))
         func make(_ record: ImageRecord, recipe: String? = nil) throws {
             let (image, lock) = try store.create(record)
             lock.release()
