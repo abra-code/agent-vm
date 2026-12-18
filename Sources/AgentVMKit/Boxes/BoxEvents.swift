@@ -36,6 +36,8 @@ public struct BoxEventLog: Sendable {
         case send
         /// The box got another name (`detail`: "from <old> to <new>").
         case rename
+        /// The box user's sudo rule from `box sudo` was put in place or taken away (`detail`).
+        case sudo
     }
 
     /// A file or folder sent to the box.
@@ -72,7 +74,7 @@ public struct BoxEventLog: Sendable {
         public var running: Bool?
         public var items: [Item]?
         /// start: the image and the network mode; ready: the guest daemon's version; stop:
-        /// why, when it was not asked for; rename: the two names.
+        /// why, when it was not asked for; rename: the two names; sudo: on or off, and why.
         public var detail: String?
 
         public init(_ event: Kind, time: Date = Date(), pid: Int32? = getpid(), path: String? = nil, readOnly: Bool? = nil,

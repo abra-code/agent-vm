@@ -19,7 +19,7 @@ extension BoxCommand {
                 network rules or mode were changed (the rules before and after, and whether it \
                 ran: a running box is told of the change at once); its screen was shown; its password \
                 or other text was typed into the screen (never what was typed); files were sent \
-                to it. Programs are in `box execlog` and connections in `box netlog`.
+                to it; it was renamed; its user's sudo from `box sudo` was turned on or off. Programs are in `box execlog` and connections in `box netlog`.
 
                 The log is kept on this Mac (Boxes/<name>/events.jsonl), out of the box's reach, \
                 since agent-vm 0.7.19: a box started by an earlier agent-vm has no events until \
@@ -77,7 +77,7 @@ extension BoxCommand {
         static func text(_ event: BoxEventLog.Event) -> String {
             var line = "\(Output.time(event.time))  \(event.event.rawValue.padding(toLength: 8, withPad: " ", startingAt: 0))"
             switch event.event {
-            case .start, .ready, .stop, .rename:
+            case .start, .ready, .stop, .rename, .sudo:
                 line += event.detail.map { "  \($0)" } ?? ""
             case .share:
                 line += "  \(event.path ?? "?")\(event.readOnly == true ? " (read only)" : "")"

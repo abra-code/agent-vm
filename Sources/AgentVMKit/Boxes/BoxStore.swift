@@ -36,8 +36,11 @@ import Virtualization
 public struct BoxRecord: Codable, Equatable, Sendable {
     /// The newest format this agent-vm reads. 2: the record names its password's Keychain
     /// item; 3: the box is a Linux guest (see `ImageRecord.formatVersion`, which says what a
-    /// new record is written as).
-    public static let currentFormatVersion = 3
+    /// new record is written as); 4: it has `sudo` or `hadRoot` (BoxSudo).
+    public static let currentFormatVersion = 4
+    /// What a record with `sudo` or `hadRoot` is written as, so that an older agent-vm refuses it
+    /// instead of writing it back without them.
+    public static let sudoFormatVersion = 4
 
     public var formatVersion: Int
     public var name: String
@@ -79,6 +82,11 @@ public struct BoxRecord: Codable, Equatable, Sendable {
     /// The names the box had before `box rename`, oldest first. What a session noted about a
     /// box, it noted under the name the box had then.
     public var formerNames: [String]?
+    /// A Linux box's own sudo rule while it is on (`box sudo`); nil when off.
+    public var sudo: BoxSudo?
+    /// `box sudo on` was used on this box: whatever root left in it may still be there. Kept
+    /// until `box recreate`, which writes a new record.
+    public var hadRoot: Bool?
 
     public var effectiveNetwork: BoxNetwork {
         return network ?? .legacy
@@ -859,7 +867,7 @@ public struct BoxStore: Sendable {
         try save(Box(record: record, directory: box.directory))
     }
 
-    private func save(_ box: Box) throws {
+    func save(_ box: Box) throws {
         let path = box.directory.appendingPathComponent(Self.recordName)
         do {
             try SessionStore.encoder.encode(box.record).write(to: path, options: .atomic)

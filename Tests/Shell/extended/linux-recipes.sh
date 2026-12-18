@@ -254,6 +254,84 @@ test_the_sudo_recipe_gives_sudo_and_the_record_says_so() {
     assert_eq "$_output" $'0\nagent\nroot 440' "sudo in the box" || return 1
 }
 
+# box sudo in a running box: on gives the box user root through its own rule file; off takes
+# it away at once; a rule for one run is gone after a restart and one kept is not; a rule
+# written by hand is removed at the next start; the record keeps "had root" until recreate.
+test_box_sudo_on_off_and_across_restarts() {
+    require_linux_image || return $(( $? == 1 ? 0 : 1 ))
+    local _box="shtest-bsudo-$$"
+    cleanup_on_exit box "$_box"
+    run_avm box create "$_box" --image "$LINUX_TEST_IMAGE" --memory-gb 2
+    assert_status 0 || return 1
+    run_avm box start "$_box"
+    assert_status 0 || return 1
+    run_avm exec --box "$_box" -- /bin/sh -c 'sudo -n true'
+    [ "$STATUS" -ne 0 ] || { fail "the box user had sudo before box sudo on"; return 1; }
+
+    run_avm box sudo "$_box" on
+    assert_status 0 || return 1
+    assert_out_contains "until the box stops" || return 1
+    run_avm exec --box "$_box" -- /bin/sh -c 'sudo -n id -u; sudo -n stat -c "%U %a" /etc/sudoers.d/agent-vm-box'
+    assert_status 0 || return 1
+    assert_eq "$OUT" $'0\nroot 440' "root through the box's rule" || return 1
+    run_avm box status "$_box" --json
+    assert_eq "$(printf '%s' "$OUT" | /usr/bin/jq -c '[.sudo.on, .sudo.keep, .box.hadRoot, .box.formatVersion]')" '[true,false,true,4]' "status" || return 1
+
+    # Off: at once, rule file and all.
+    run_avm box sudo "$_box" off
+    assert_status 0 || return 1
+    run_avm exec --box "$_box" -- /bin/sh -c 'sudo -n true'
+    [ "$STATUS" -ne 0 ] || { fail "sudo still worked after box sudo off"; return 1; }
+    run_avm exec --box "$_box" --user root -- /bin/sh -c 'test -e /etc/sudoers.d/agent-vm-box && echo there || echo gone'
+    assert_eq "$OUT" "gone" "the rule file after off" || return 1
+
+    # For one run: gone after a restart, and the record says so.
+    run_avm box sudo "$_box" on
+    assert_status 0 || return 1
+    "$AGENT_VM" box stop "$_box" > /dev/null
+    run_avm box start "$_box"
+    assert_status 0 || return 1
+    run_avm exec --box "$_box" -- /bin/sh -c 'sudo -n true'
+    [ "$STATUS" -ne 0 ] || { fail "a rule for one run outlived the restart"; return 1; }
+    run_avm box status "$_box" --json
+    assert_eq "$(printf '%s' "$OUT" | /usr/bin/jq -c '[.sudo.on, (.box | has("sudo")), .box.hadRoot]')" '[false,false,true]' "status after the restart" || return 1
+
+    # Kept: still there after a restart.
+    run_avm box sudo "$_box" on --keep
+    assert_status 0 || return 1
+    assert_out_contains "kept across restarts" || return 1
+    "$AGENT_VM" box stop "$_box" > /dev/null
+    run_avm box start "$_box"
+    assert_status 0 || return 1
+    run_avm exec --box "$_box" -- /bin/sh -c 'sudo -n id -u'
+    assert_eq "$OUT" "0" "a kept rule after the restart" || return 1
+    run_avm box sudo "$_box" off
+    assert_status 0 || return 1
+
+    # By hand, while the record says off: removed at the next start.
+    run_avm exec --box "$_box" --user root -- /bin/sh -c 'printf "agent ALL=(ALL:ALL) NOPASSWD: ALL\n" > /etc/sudoers.d/agent-vm-box && chmod 440 /etc/sudoers.d/agent-vm-box'
+    assert_status 0 || return 1
+    "$AGENT_VM" box stop "$_box" > /dev/null
+    run_avm box start "$_box"
+    assert_status 0 || return 1
+    run_avm exec --box "$_box" -- /bin/sh -c 'sudo -n true'
+    [ "$STATUS" -ne 0 ] || { fail "a rule written by hand outlived the restart"; return 1; }
+    assert_contains "$(/bin/cat "$(box_folder "$_box")/supervisor.log")" "which the box's record does not name" "the supervisor's log" || return 1
+    run_avm box events "$_box"
+    assert_out_contains "off: the box started again" || return 1
+    assert_out_contains "which the record did not name" || return 1
+
+    # Had root until recreate.
+    run_avm box list
+    assert_out_contains "had root" || return 1
+    "$AGENT_VM" box stop "$_box" > /dev/null
+    run_avm box recreate "$_box"
+    assert_status 0 || return 1
+    run_avm box status "$_box" --json
+    assert_eq "$(printf '%s' "$OUT" | /usr/bin/jq -c '[.sudo.hadRoot, (.box | has("hadRoot"))]')" '[false,false]' "status after recreate" || return 1
+    "$AGENT_VM" box delete "$_box" > /dev/null
+}
+
 # Node 24 from nodejs.org, Python, and the agents' command-line tools, the same recipe that a
 # macOS image takes. Downloads about 400 MB, so only when asked for. The image is kept under
 # the name in $AGENT_VM_TEST_LINUX_AGENT_IMAGE when that is set (and no image has the name).

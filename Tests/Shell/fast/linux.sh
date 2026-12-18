@@ -137,3 +137,62 @@ test_cloud_image_of_the_wrong_kind_is_refused() {
     assert_err_contains "backed.img is not a disk image agent-vm can read: it needs a backing file" || return 1
     assert_missing "$AGENT_VM_HOME/Images/x" || return 1
 }
+
+# box sudo on boxes that do not run: a macOS box is refused; a stopped Linux box says off, is
+# refused `on` (the rule is written into a running box), and `off` changes nothing in it.
+test_box_sudo_on_stopped_and_macos_boxes() {
+    fake_image mac
+    run_avm box create m --image mac
+    assert_status 0 || return 1
+    run_avm box sudo m
+    assert_status 64 || return 1
+    assert_err_contains "box m is a macOS box" || return 1
+    run_avm box list --json
+    assert_eq "$(printf '%s' "$OUT" | /usr/bin/jq -r '.[0] | has("sudo")')" "false" "a macOS box's sudo key" || return 1
+
+    fake_linux_image deb
+    fake_linux_box work deb
+    run_avm box sudo work off --keep
+    assert_status 64 || return 1
+    assert_err_contains "--keep applies to on" || return 1
+    run_avm box sudo work
+    assert_status 0 || return 1
+    assert_eq "$OUT" "Box work: sudo is off." "status" || return 1
+    run_avm box sudo work on
+    assert_status 1 || return 1
+    assert_err_contains "work" || return 1
+    run_avm box sudo work off
+    assert_status 0 || return 1
+    assert_missing "$AGENT_VM_HOME/Boxes/work/events.jsonl" || return 1
+    assert_eq "$(/usr/bin/jq -r '.formatVersion' "$AGENT_VM_HOME/Boxes/work/box.json")" "3" "the record's format" || return 1
+    run_avm box sudo work --json
+    assert_eq "$(printf '%s' "$OUT" | /usr/bin/jq -c '.sudo')" '{"hadRoot":false,"image":false,"keep":false,"on":false}' "--json" || return 1
+}
+
+# A record that says sudo is on: kept across restarts it is on in a stopped box too, for one
+# run it is not; either way the box had root, which `off` does not take back.
+test_box_sudo_as_the_record_says() {
+    fake_linux_image deb
+    fake_linux_box work deb
+    local _record="$AGENT_VM_HOME/Boxes/work/box.json"
+    /usr/bin/jq '.formatVersion = 4 | .hadRoot = true | .sudo = {"since": "2026-12-18T10:00:00Z", "keep": true}' "$_record" > "$SCRATCH/box.json" || { fail "jq"; return 1; }
+    /bin/mv "$SCRATCH/box.json" "$_record"
+    run_avm box list
+    assert_status 0 || return 1
+    assert_out_contains "network open  sudo" || return 1
+    assert_out_contains "sudo without a password for agent since" || return 1
+    assert_out_contains "kept across restarts (\`agent-vm box sudo work off\` takes it away)" || return 1
+    run_avm box status work --json
+    assert_eq "$(printf '%s' "$OUT" | /usr/bin/jq -c '[.sudo.on, .sudo.keep, .sudo.hadRoot, .box.hadRoot]')" '[true,true,true,true]' "status --json" || return 1
+    # For one run: off in a stopped box, which goes at its next start.
+    /usr/bin/jq '.sudo.keep = null' "$_record" > "$SCRATCH/box.json" && /bin/mv "$SCRATCH/box.json" "$_record"
+    run_avm box sudo work
+    assert_eq "$OUT" $'Box work: sudo is off; the rule from its last run goes when it starts.\n  It had root through box sudo: what a program left then may still be there; `agent-vm box recreate work` makes it clean.' "status" || return 1
+    run_avm box sudo work off
+    assert_status 0 || return 1
+    assert_eq "$(/usr/bin/jq -c '[.formatVersion, .hadRoot, has("sudo")]' "$_record")" '[4,true,false]' "the record after off" || return 1
+    assert_contains "$(/bin/cat "$AGENT_VM_HOME/Boxes/work/events.jsonl")" '"event":"sudo"' "the events" || return 1
+    run_avm box list
+    assert_out_contains "network open  had root" || return 1
+    assert_out_contains "had root through box sudo" || return 1
+}

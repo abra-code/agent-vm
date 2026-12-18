@@ -116,6 +116,10 @@ A kernel manages memory in pages of one size, fixed when the kernel is built: 4 
 - **A root shell, for setting up by hand:** `agent-vm box shell work --user root` opens root's login shell in the box on your terminal, over the same private channel as `exec`. It grants the box user nothing.
 - **`Recipes/linux-sudo`** gives an image passwordless sudo for the box user, if you accept that every program in a box of it can be root. [The Recipes page](../Recipes/README.md) says what that widens.
 - **An image with sudo for testing installers.** A Linux user on a desktop has `sudo`, and an installer that runs `sudo` itself, rather than being run as root, can only be tested the way users run it in a box whose user has it: `agent-vm image create ubuntu-agents-sudo --from ubuntu-agents --recipe Recipes/linux-sudo/recipe.json`, or `fedora-gnome-sudo` from `fedora-gnome`. Running the whole installer as root tests something else: it installs into root's home folder and registers for root.
+- **Sudo for one box, for a while** (since 0.9.1): `agent-vm box sudo work on` puts the same rule as `Recipes/linux-sudo` in place in a running box, in a file of its own (`/etc/sudoers.d/agent-vm-box`), so that a box made from an image without sudo can set itself up or run an installer as a user with sudo would. It lasts until the box stops; `--keep` keeps it across restarts. `box sudo work off` takes it away at once (in a stopped box, at its next start), and `box sudo work` says whether it is on. `box list` and `box status` show "sudo" for the box, and with `--json` a `sudo` object (`on`, `since`, `keep`, `hadRoot`, `image`); `box events` lists each change.
+  - **Turning it off does not make the box trustworthy again.** While sudo was on, any program in the box could have left a way back to root: a setuid program, a sudoers file of its own, a changed system file. So the box's record keeps `hadRoot` for good, and `box list` shows "had root". The way back to a clean box is `agent-vm box recreate work`, which makes it again from its image.
+  - **A rule at the box's path that its record does not name** (written there by hand as root) is removed at the next start too, before the box is ready. The image's own rule, `/etc/sudoers.d/agent-vm`, is never touched: a box of an image built with `Recipes/linux-sudo` has sudo whatever `box sudo` says, and `box list` shows "sudo (image)".
+  - **The record is written in format 4** once `box sudo on` was used, so an agent-vm older than 0.9.1 refuses it instead of writing it back without `hadRoot`.
 - **What an agent wanted root for** is in the box's journal: `agent-vm exec --box work --user root -- journalctl -t sudo` lists each refused `sudo` with its command (a `sudo -n`, which gives up before it asks for a password, leaves no line). That is Debian's sudo; Ubuntu's (sudo-rs) refuses with "I'm sorry agent. I'm afraid I can't do that" and writes no line for a refusal.
 
 ## Where programs are found
@@ -209,7 +213,7 @@ A Linux box has no screen unless its image installed a desktop with a recipe tha
 | Port forwards from the Mac into a box | Not built for either system. |
 | Memory given back to the Mac | A box keeps what it has touched until it stops. |
 | A name per box | Every box's host name is `box`. |
-| An easy way for an agent to install a system package | Today: a recipe, root from the Mac, or the sudo recipe. |
+| An easy way for an agent to install a system package | Today: a recipe, root from the Mac, `box sudo` for a while, or the sudo recipe. |
 
 ## For applications
 

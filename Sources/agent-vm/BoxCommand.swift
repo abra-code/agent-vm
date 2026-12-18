@@ -22,10 +22,11 @@ struct BoxCommand: ParsableCommand {
             the box on this terminal, `box view` shows its screen in a window, `box send` \
             copies files from this Mac into its Downloads folder, `box execlog` \
             shows what exec and shell ran there, `box status` shows its state without \
-            starting anything, and `box info` adds the space it takes on disk.
+            starting anything, and `box info` adds the space it takes on disk. `box sudo` \
+            gives a Linux box's user sudo without a password for a while.
             """,
         subcommands: [Create.self, Recreate.self, SetSize.self, Rename.self, List.self, Status.self, Info.self, Start.self, GC.self, SyncClock.self, Unshare.self, Stop.self, Delete.self, Shell.self, View.self, ExecLogCommand.self, Network.self, NetLog.self, EventLogCommand.self, Send.self,
-                      Packs.self, Serve.self]
+                      Sudo.self, Packs.self, Serve.self]
     )
 
     /// After a box got its memory (created, or resized): a note when the size starts but is
@@ -159,6 +160,8 @@ struct BoxCommand: ParsableCommand {
             /// What it lacks next to its image (BoxNeed): `recreate` after `image update`,
             /// `image update-guest` or a rebuild of the image.
             var needs: [BoxNeed]
+            /// A Linux box's sudo (BoxSudo); nil for a macOS box.
+            var sudo: BoxSudoStatus?
 
             /// `image`: the box's image's record now, nil when it is gone. `memory`: a running
             /// box's memory figures too (BoxStatus.of). `diskUsage`: its space, as the caller measured it.
@@ -166,6 +169,8 @@ struct BoxCommand: ParsableCommand {
                 self.status = BoxStatus.of(box, memory: memory)
                 self.box = box.record
                 self.needs = box.record.needs(image: image)
+                // As a supervisor holds the box: one starting now settles its rule at once.
+                self.sudo = box.record.effectiveGuest == .linux ? BoxSudoStatus(box.record, running: status.state != .stopped, image: image) : nil
                 // Held by a supervisor (or, briefly, by another command changing the box).
                 self.running = status.state != .stopped
                 self.path = box.directory.path
@@ -178,6 +183,7 @@ struct BoxCommand: ParsableCommand {
                 case path
                 case diskUsage
                 case needs
+                case sudo
                 case passwordStorage
                 case guest
                 case system
@@ -195,6 +201,7 @@ struct BoxCommand: ParsableCommand {
                 try container.encode(path, forKey: .path)
                 try container.encodeIfPresent(diskUsage, forKey: .diskUsage)
                 try container.encode(needs, forKey: .needs)
+                try container.encodeIfPresent(sudo, forKey: .sudo)
                 // Where the account's password is: keychain or file. A Linux box's account has none.
                 if box.effectiveGuest == .macOS {
                     try container.encode(box.passwordID == nil ? AccountPassword.Storage.file : .keychain, forKey: .passwordStorage)
@@ -213,12 +220,24 @@ struct BoxCommand: ParsableCommand {
                 return try? store.image(named: box.record.image).record
             }
 
+            /// The first line's word for a Linux box's sudo: its own rule, its image's, or that it
+            /// had root through `box sudo` once.
+            var sudoMark: String {
+                guard let sudo else {
+                    return ""
+                }
+                if sudo.on {
+                    return "  sudo"
+                }
+                return (sudo.image ? "  sudo (image)" : "") + (sudo.hadRoot ? "  had root" : "")
+            }
+
             /// The entry for a person: a line with the essentials, then indented details.
             var lines: [String] {
                 // padding(toLength:) truncates: "unresponsive" is longer than the column.
                 let name = status.state.rawValue
                 let state = name.padding(toLength: max(8, name.count), withPad: " ", startingAt: 0)
-                var lines = ["\(box.name)  \(state)  image \(box.image) (\(box.systemBuild))  \(box.cpuCount) CPUs  \(box.memoryBytes >> 30) GB  network \(box.effectiveNetwork.mode.rawValue)\(box.disposable == true ? "  disposable" : "")"]
+                var lines = ["\(box.name)  \(state)  image \(box.image) (\(box.systemBuild))  \(box.cpuCount) CPUs  \(box.memoryBytes >> 30) GB  network \(box.effectiveNetwork.mode.rawValue)\(box.disposable == true ? "  disposable" : "")\(sudoMark)"]
                 if status.state != .stopped {
                     if let pid = status.pid {
                         var line = "    supervisor pid \(pid)"
@@ -257,6 +276,11 @@ struct BoxCommand: ParsableCommand {
                             lines.append("      \(note)")
                         }
                     }
+                }
+                if let sudo, sudo.on {
+                    lines.append("    sudo without a password for \(box.userName)\(sudo.since.map { " since \(Output.time($0))" } ?? ""), \(sudo.keep ? "kept across restarts" : "until the box stops") (`agent-vm box sudo \(box.name) off` takes it away)")
+                } else if let sudo, sudo.hadRoot {
+                    lines.append("    had root through box sudo: what a program left then may still be there; `agent-vm box recreate \(box.name)` makes it clean")
                 }
                 for need in needs where need.kind == .recreate {
                     let why: String

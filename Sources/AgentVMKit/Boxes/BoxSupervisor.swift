@@ -355,6 +355,16 @@ public final class BoxSupervisor {
             if told?.report != ExitReport(status: 0) {
                 log("Could not tell the guest's kernel to stop at its first fault; a fault may go on to damage the box's disk")
             }
+            // Before the box is ready, so that no program run through exec finds a rule that
+            // the record says is gone.
+            do {
+                try await settleSudo(machine)
+            } catch {
+                log("Cannot take the box user's sudo rule away (\(error)); stopping")
+                noteStop("the sudo rule could not be taken away")
+                await shutDown(machine)
+                throw error
+            }
         }
         state.set(.ready, guestVersion: hello.version, guestFeatures: hello.features ?? [])
         log("Ready in \(Int(ImageBuilder.seconds(clock.now - began))) s: agent-vm-guest \(hello.version ?? "?")")
@@ -900,6 +910,30 @@ public final class BoxSupervisor {
         }
         return AgentVMError.supervisorRefused("box \(box.name) is running programs on \(busy.path)\(mode), and \(reason), so it cannot share \(asked) now; "
             + "start from \(busy.path)\(mode) to work beside those programs, wait until they end, or use another box")
+    }
+
+    /// At start: the box user's sudo rule from `box sudo` stays only when it was kept across
+    /// restarts. Otherwise whatever is at its path goes (a rule given for the last run, or one
+    /// written there by hand), and a record that still names the rule is cleared.
+    private func settleSudo(_ machine: GuestMachine) async throws {
+        let grant = box.record.sudo
+        if let grant, grant.keep == true {
+            log("Sudo: the box user's rule from `box sudo` is kept across restarts (on since \(ISO8601DateFormatter().string(from: grant.since)))")
+            return
+        }
+        let result = try await guestCapture(machine, GuestRequest(op: .exec, argv: ["/bin/sh", "-c", BoxSudoRule.removeScript], cwd: "/", user: "root"))
+        guard result.report == ExitReport(status: 0) else {
+            throw AgentVMError.guestCommandFailed(command: "remove \(BoxSudoRule.path)", status: result.report.shellStatus,
+                                                  output: (result.stderr + result.stdout).trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let removed = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "removed"
+        if grant != nil {
+            box = try BoxStore(root: storeRoot).updateSudo(named: box.name, to: nil, stopped: false, detail: "off: the box started again")
+            log("Sudo: the box user's rule from `box sudo` was for one run and is taken away")
+        } else if removed {
+            log("Sudo: removed \(BoxSudoRule.path), which the box's record does not name")
+            note(.init(.sudo, detail: "off: removed \(BoxSudoRule.path), which the record did not name"))
+        }
     }
 
     /// Runs one guest request; throws unless it exits with status 0.

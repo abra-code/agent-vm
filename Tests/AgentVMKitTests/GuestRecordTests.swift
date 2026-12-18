@@ -85,7 +85,7 @@ import Virtualization
         #expect(ImageRecord.formatVersion(passwordID: nil, guest: nil) == 1)
         #expect(ImageRecord.formatVersion(passwordID: "some-id", guest: .macOS) == 2)
         #expect(ImageRecord.formatVersion(passwordID: "some-id", guest: nil) == 2)
-        #expect(ImageRecord.currentFormatVersion == 3 && BoxRecord.currentFormatVersion == 3)
+        #expect(ImageRecord.currentFormatVersion == 3 && BoxRecord.currentFormatVersion == 4)
         #expect(Self.linuxRecord().formatVersion == 3)
     }
 
