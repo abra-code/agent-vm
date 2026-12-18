@@ -113,7 +113,9 @@ A kernel manages memory in pages of one size, fixed when the kernel is built: 4 
 
 - **The box user** (`agent` unless you chose another name) has the home `/home/agent`, `bash` as its shell, no password, and no group but its own.
 - **It cannot become root by itself:** there is no sudo rule for it. Root is yours, from the Mac: `agent-vm exec --box work --user root -- apt-get install -y ripgrep` (on the allowlist network, with `--allow pack:debian`). Better still, a recipe, so that the next box has the package too.
+- **A root shell, for setting up by hand:** `agent-vm box shell work --user root` opens root's login shell in the box on your terminal, over the same private channel as `exec`. It grants the box user nothing.
 - **`Recipes/linux-sudo`** gives an image passwordless sudo for the box user, if you accept that every program in a box of it can be root. [The Recipes page](../Recipes/README.md) says what that widens.
+- **An image with sudo for testing installers.** A Linux user on a desktop has `sudo`, and an installer that runs `sudo` itself, rather than being run as root, can only be tested the way users run it in a box whose user has it: `agent-vm image create ubuntu-agents-sudo --from ubuntu-agents --recipe Recipes/linux-sudo/recipe.json`, or `fedora-gnome-sudo` from `fedora-gnome`. Running the whole installer as root tests something else: it installs into root's home folder and registers for root.
 - **What an agent wanted root for** is in the box's journal: `agent-vm exec --box work --user root -- journalctl -t sudo` lists each refused `sudo` with its command (a `sudo -n`, which gives up before it asks for a password, leaves no line). That is Debian's sudo; Ubuntu's (sudo-rs) refuses with "I'm sorry agent. I'm afraid I can't do that" and writes no line for a refusal.
 
 ## Where programs are found
