@@ -257,6 +257,27 @@ public final class ImageBuilder {
         }
     }
 
+    /// A new macOS image is first signed in to over the Mac's shared network: the guest's
+    /// address is the newest lease for its network card, the key of whatever answers there is
+    /// taken on first sight, and the new account's password is sent to it. A box with an open
+    /// network is on that network and could answer in the guest's place, so no macOS image is
+    /// built while one runs: checked when the build starts, and again right before the
+    /// sign-in (`beforeSignIn`), since the installation in between takes many minutes.
+    public func checkNoOpenBox(beforeSignIn: Bool = false) throws {
+        let open = try BoxStore(root: store.root).runningWithOpenNetwork()
+        guard let first = open.first else {
+            return
+        }
+        let who = open.count == 1 ? "box \(first) runs" : "boxes \(open.joined(separator: ", ")) run"
+        let stop = open.map { "agent-vm box stop \($0)" }.joined(separator: "; ")
+        // A rebuild (`shownName`) leaves the image itself as it was: that one is not to be deleted.
+        let again = shownName == nil ? "delete the image and build again" : "run the rebuild again"
+        let next = beforeSignIn ? "this build was stopped before the sign-in: \(again)" : "then build again"
+        throw AgentVMError.hostNotReady("\(who) with an open network, and a macOS image is not built meanwhile. "
+            + "The first sign-in to the new system goes over the Mac's shared network, where such a box could answer in its place and be sent the new account's password. "
+            + "Stop \(open.count == 1 ? "it" : "them") first (\(stop)); \(next)")
+    }
+
     /// Builds the image; on failure the record says which step failed and the folder is kept
     /// for inspection (`agent-vm image delete` removes it).
     public func build(_ options: ImageBuildOptions) async throws -> GoldenImage {
@@ -285,6 +306,14 @@ public final class ImageBuilder {
             throw AgentVMError.imageExists(name: options.name, state: state)
         }
         try Self.checkHost(HostFacts.current(storeRoot: store.root))
+        try checkNoOpenBox()
+        // Said now, minutes before the sign-in, while there is time to stop one; the guest of
+        // this build is not running yet, so every card counted is another machine's.
+        let others = GuestNetwork.sharedNetworkCards().count
+        if others > 0 {
+            notice("  note: \(others == 1 ? "a virtual machine is" : "\(others) virtual machines are") on the Mac's shared network (not agent-vm boxes with a closed network). "
+                + "The first sign-in to the new system, some minutes from now, trusts the first answer at the new guest's address; stop any that is not yours to trust before then.")
+        }
 
         subject = shownName ?? options.name
         progress("restore-image", "Reading \(options.restoreImage.path)")
@@ -772,6 +801,12 @@ public final class ImageBuilder {
 
         do {
             let host = try await waitForSSH(machine, macAddress: image.record.macAddress)
+            try checkNoOpenBox(beforeSignIn: true)
+            let others = GuestNetwork.sharedNetworkCards().count - 1
+            if others > 0 {
+                notice("  note: \(others == 1 ? "another virtual machine is" : "\(others) other virtual machines are") on the Mac's shared network (not agent-vm boxes with a closed network). "
+                    + "The sign-in, which follows at once, trusts the first answer at the new guest's address; if one of them is not yours to trust, do not use this image: stop it and build again.")
+            }
             let ssh = GuestSSH(host: host, user: image.record.userName,
                                password: image.record.passwordID.map { .item($0) } ?? .file(image.passwordURL),
                                knownHostsFile: image.knownHostsURL, askpassProgram: options.askpassProgram)

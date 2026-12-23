@@ -21,6 +21,27 @@ import Foundation
 public enum GuestNetwork {
     public static let leasesPath = "/var/db/dhcpd_leases"
 
+    /// The network cards of virtual machines on the Mac's shared networks, by interface name:
+    /// the system makes one "vmenet" interface for each (this Mac's own guests included,
+    /// whatever program runs them). A box with a closed network has none.
+    public static func sharedNetworkCards() -> [String] {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0 else {
+            return []
+        }
+        defer { freeifaddrs(first) }
+        var names = Set<String>()
+        var entry = first
+        while let current = entry {
+            let name = String(cString: current.pointee.ifa_name)
+            if name.hasPrefix("vmenet") {
+                names.insert(name)
+            }
+            entry = current.pointee.ifa_next
+        }
+        return names.sorted()
+    }
+
     public struct Lease: Equatable, Sendable {
         public var address: String
         public var hardwareAddress: String

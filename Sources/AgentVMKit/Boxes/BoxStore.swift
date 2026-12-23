@@ -428,6 +428,20 @@ public struct BoxStore: Sendable {
         return (boxes, problems)
     }
 
+    /// The running boxes whose network is open, by name: they are on the Mac's shared network,
+    /// with every other virtual machine that uses it. A box's mode cannot change while it
+    /// runs. A lock another command only tests for a moment is not a running box, so one that
+    /// looks held is looked at twice. Throws when the boxes cannot be listed at all (no boxes
+    /// folder yet is no boxes): the caller cannot tell then, and must not go on as if none ran.
+    public func runningWithOpenNetwork() throws -> [String] {
+        let open = try list().boxes.filter { $0.record.effectiveNetwork.mode == .open && $0.isRunning }
+        if open.isEmpty {
+            return []
+        }
+        usleep(100_000)
+        return open.filter(\.isRunning).map(\.name)
+    }
+
     /// Replaces the box's network policy. The mode decides the network card, so it changes
     /// only while the box is stopped; rules can change any time (a running supervisor rereads
     /// them on the control socket's `reload`).

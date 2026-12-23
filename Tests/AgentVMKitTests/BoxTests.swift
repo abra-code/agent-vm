@@ -1185,9 +1185,10 @@ final class ShortFolder {
         #expect(throws: AgentVMError.self) {
             _ = try ProjectShare.validated("", storeRoot: store)
         }
-        // Each user's temporary folders are not the system's, nor is /private/tmp.
+        // Each user's temporary folders are not the system's, nor is /private/tmp: a folder in
+        // one is a project (the temporary folder itself is not, see RiskySharesTests).
         let temporary = try FileSystem.canonicalPath(NSTemporaryDirectory())
-        #expect(try ProjectShare.validated(temporary, storeRoot: store) == temporary)
+        #expect(try ProjectShare.validated(temporary, storeRoot: store, readOnly: true) == temporary)
         #expect(try ProjectShare.validated(scratch.project.path, storeRoot: store) == scratch.project.path)
         // The prefixes that lead to the same folders, however they are stacked.
         #expect(ProjectShare.withoutVolumePrefixes("/.nofollow/system/volumes/data/opt/homebrew") == "/opt/homebrew")

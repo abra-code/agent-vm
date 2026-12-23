@@ -97,16 +97,20 @@ public enum ProjectShare {
     /// agent-vm store), nothing inside ~/Library or a hidden folder of the home folder
     /// (keychains, keys, application data), nothing in the folders of programs the Mac runs
     /// or holding one unless `readOnly` (`systemFolder(of:)`, `systemFolder(heldBy:)`, ~/bin,
-    /// ~/Applications), never /dev or /cores,
+    /// ~/Applications), never /dev or /cores, not a temporary folder itself or the folder
+    /// `program` (this agent-vm) runs from unless `readOnly` (`temporaryRoot(of:)`,
+    /// `programFolder(heldBy:program:)`),
     /// and, with `checkLinks`, no way there through a link a box could have made
     /// (`linkCrossed`). A relative path is taken from `currentFolder()`.
-    public static func validated(_ path: String, storeRoot: URL, readOnly: Bool = false, checkLinks: Bool = true) throws -> String {
+    public static func validated(_ path: String, storeRoot: URL, readOnly: Bool = false, checkLinks: Bool = true,
+                                 program: URL? = Bundle.main.executableURL) throws -> String {
         let given = absolute(path)
         var walked: Walk?
         if checkLinks {
             // Where a box can write: folders that can be shared writable. A read-only share
-            // gives it none, so a link in one is not the box's.
-            let found = walk(given, isShareable: { (try? validated($0, storeRoot: storeRoot, checkLinks: false)) != nil })
+            // gives it none, so a link in one is not the box's. Without `program`: another
+            // agent-vm (the installed one) may have shared the folder this one runs from.
+            let found = walk(given, isShareable: { (try? validated($0, storeRoot: storeRoot, checkLinks: false, program: nil)) != nil })
             if case let .crossed(link, target) = found {
                 // The names are the box's to choose: no terminal controls from them.
                 let (link, target) = (Printable.line(link, limit: 1024), Printable.line(target, limit: 1024))
@@ -172,7 +176,62 @@ public enum ProjectShare {
         if !readOnly, let system = systemFolder(heldBy: project) {
             throw AgentVMError.unsuitableProject(path: project, reason: Self.programsReason(system, holds: true))
         }
+        if !readOnly, let temporary = temporaryRoot(of: project) {
+            throw AgentVMError.unsuitableProject(path: project, reason: "it is \(temporary), a temporary folder itself, where other programs keep their working files; share a folder inside it, or share it read only (--read-only)")
+        }
+        if !readOnly, let folder = programFolder(heldBy: project, program: program) {
+            throw AgentVMError.unsuitableProject(path: project, reason: "it holds the agent-vm that is running (in \(Printable.line(folder, limit: 1024))) with the files it reads beside itself; a box that could change them could change what this Mac runs next. Share it read only (--read-only), or run an installed agent-vm, which is outside the folder")
+        }
         return project
+    }
+
+    /// `project` (canonical) as the error names it when it is a temporary folder itself:
+    /// /private/tmp, or a per-user root in /private/var/folders (the folder of a user's
+    /// temporary items, caches or other per-user data, and the two folders above it). Other
+    /// programs keep their working files there; a folder inside one is a project like any
+    /// other. By both names of the folder, as for `systemFolder(of:)`.
+    static func temporaryRoot(of project: String) -> String? {
+        var names = [project]
+        if let place = FileSystem.physicalPath(project) {
+            names.append(place)
+        }
+        for name in names {
+            let plain = withoutVolumePrefixes(name.lowercased())
+            if plain == "/private/tmp" {
+                return "/private/tmp"
+            }
+            let users = "/private/var/folders/"
+            if plain.hasPrefix(users), plain.dropFirst(users.count).split(separator: "/").count <= 3 {
+                return project
+            }
+        }
+        return nil
+    }
+
+    /// The folder `program` runs from, when `project` (canonical) is that folder or holds it:
+    /// the program itself, and the recipes, packs.json and agents.json it reads from the
+    /// folder beside it, would be the box's to change. The folder of the file counts, and
+    /// that of every link on the way to it from the name the program was started by (a box
+    /// could replace a link as well as the file). Compared as files, whatever names lead
+    /// there; the name may hold ".." (a start as ../checkout/agent-vm), so it is resolved as
+    /// the kernel does. An installed agent-vm is in a hidden folder of the home folder, which is not
+    /// shared anyway; this is for one run from the folder it was built in.
+    static func programFolder(heldBy project: String, program: URL?) -> String? {
+        guard let program, let projectID = FileSystem.identity(project) else {
+            return nil
+        }
+        var folders: [String] = []
+        let found = walk(program.path, isShareable: {
+            folders.append($0)
+            return false
+        })
+        // A program whose file is gone (a build replacing it) is known by its name alone.
+        var file = program.standardizedFileURL.path
+        if case let .resolved(path) = found {
+            file = path
+        }
+        folders.append((file as NSString).deletingLastPathComponent)
+        return folders.first { SessionStore.isAtOrAbove(projectID, $0) }
     }
 
     /// Why a folder of programs is not shared writable, and what to do instead; `holds`: the

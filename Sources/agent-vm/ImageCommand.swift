@@ -187,6 +187,8 @@ struct ImageCommand: ParsableCommand {
                     diskBytes: diskGB.map { UInt64($0) << 30 },
                     guestDaemon: try ImageCommand.localGuestDaemon(for: guest)))
             } else {
+                // Before the downloaded restore images are read, for a build that is refused.
+                try builder.checkNoOpenBox()
                 image = try await builder.build(ImageBuildOptions(
                     name: name,
                     restoreImage: try await RestoreImageCache(root: SessionStore.defaultRoot()).resolve(ipsw ?? ""),
