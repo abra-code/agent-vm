@@ -65,6 +65,23 @@ enum ConnectReport {
     /// the session is then ended, kept for undo.
     static func run(session: Session, store: SessionStore, box: Box, terminal: Terminal, warn: (String) -> Void) -> Int32? {
         let project = ConnectRunner.tilde(session.record.project)
+        // A box that goes on running keeps the folder for a few seconds after its last program
+        // (BoxSupervisor.unshareDelay), and for as long as another runs on it: what the session
+        // left behind there could change a file (a git hook, say) after the report made here.
+        // It takes well under a second as a rule; a guest that does not answer can hold it for
+        // minutes, with signals held, so the wait is said once it shows.
+        let waiting = DispatchWorkItem { print("Taking \(project) away from box \(box.name) before the report...") }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(3), execute: waiting)
+        let (held, heldSignal) = SignalHold.around { ControlClient.takeAway(project: session.record.project, from: box) }
+        waiting.cancel()
+        if let heldSignal {
+            end(session, store: store, warn: warn)
+            return heldSignal
+        }
+        let stillShared = (try? held.get()) ?? nil
+        if let reason = stillShared {
+            warn("box \(box.name) still shares \(project) (\(Printable.line(reason, limit: 200))), so files there can still change after this report")
+        }
         let (result, signal) = SignalHold.around { try store.report(id: session.id) }
         if let signal {
             end(session, store: store, warn: warn)
@@ -91,6 +108,12 @@ enum ConnectReport {
             if let activity {
                 print("  \(activity)")
             }
+            if stillShared != nil {
+                // The box can still change a file, and the snapshot is what takes that back.
+                let signal = end(session, store: store, warn: warn)
+                print("  the snapshot is kept, as the box still shares the folder: agent-vm session report \(session.id), agent-vm session undo \(session.id)")
+                return signal
+            }
             // Discarding ends an active session too.
             let (outcome, signal) = SignalHold.around { try store.discard(id: session.id) }
             if case .failure(let error) = outcome {
@@ -110,10 +133,16 @@ enum ConnectReport {
         if terminal.style.cursorControl {
             // The list, then its summary again: the list leaves nothing on the terminal.
             let summary = summaryLines(report) + (activity.map { ["  \($0)"] } ?? [])
+            // The list covers the warning above while the person decides, so it says it too:
+            // second, where the list's limit on these lines does not cut it.
+            var above = summary
+            if stillShared != nil {
+                above.insert("  warning: the box still shares the folder, so files can still change", at: 1)
+            }
             var marked = Set<String>()
             var shown = true
             do {
-                marked = try ConnectReview.list(report, summary: summary).run(on: terminal)
+                marked = try ConnectReview.list(report, summary: above).run(on: terminal)
             } catch TerminalUIError.interrupted(let signal) {
                 end(session, store: store, warn: warn)
                 return signal
@@ -183,9 +212,9 @@ enum ConnectReport {
     /// an undo of some, the session is ended and the rest stays undoable.
     private static func undo(_ session: Session, store: SessionStore, box: Box, project: String, paths: [String]?, terminal: Terminal,
                              warn: (String) -> Void) -> Int32? {
-        // A box left running still has the folder shared: what connect can see using it is other
-        // clients' programs (exec counts them). Programs the agent left running in the
-        // background are not counted; the documentation says to stop them first.
+        // A box left running can still have the folder (`run` warned then): what connect can see
+        // using it is other clients' programs (exec counts them). Programs the agent left running
+        // in the background are not counted.
         // Held: the count can take a second or more, and a signal then must not leave the
         // session active.
         let (counted, countSignal) = SignalHold.around { otherPrograms(in: box) }

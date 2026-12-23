@@ -574,6 +574,61 @@ public enum ControlClient {
         return response
     }
 
+    /// Takes the shared folder `project` (as the supervisor records it) away from a box that
+    /// still runs, at once and not after the supervisor's own delay, so that nothing in the box
+    /// can change it from here on: for a session's report, which is of no use when what the
+    /// session left running in the box changes a file after it. Returns why the box still
+    /// shares the folder, for one line of warning (it may quote the box: print it with
+    /// `Printable.line`); nil when it no longer does, or the box no longer runs. The next
+    /// program started on the folder shares it again.
+    ///
+    /// The supervisor refuses to take a folder a program runs on, and may still count the
+    /// caller's own program for a moment after it exited: a count above 0 is asked again
+    /// (`attempts` times in all, `pause` microseconds apart) before it is believed.
+    public static func takeAway(project: String, from box: Box, attempts: Int = 4, pause: useconds_t = 300_000) -> String? {
+        var programs = 0
+        for attempt in 0..<max(attempts, 1) {
+            if attempt > 0 {
+                usleep(pause)
+            }
+            guard box.isRunning else {
+                return nil
+            }
+            guard let status = try? request(.status, path: box.controlSocketPath), status.ok else {
+                return box.isRunning ? "the box did not answer" : nil
+            }
+            // A supervisor before 0.7.48 names its one folder in `project` alone, and counts
+            // every program it runs.
+            let shared = status.projects ?? status.project.map { [SharedFolder(path: $0, readOnly: status.projectReadOnly ?? false, programs: status.activeExecs ?? 0)] } ?? []
+            guard let folder = shared.first(where: { $0.path == project }) else {
+                // A program started since on a folder around the project, or inside it, took the
+                // place of the project's share. That folder is not the caller's to take.
+                return shared.first { !$0.readOnly && ProjectShare.overlaps($0.path, project) }.map { "it shares \($0.path)" }
+            }
+            // Shared again read only: the box cannot change it.
+            guard !folder.readOnly else {
+                return nil
+            }
+            programs = folder.programs
+            if programs == 0 {
+                // An older supervisor cannot decode the unshare.
+                guard let version = status.supervisorVersion, !BoxStatus.isOlder(version, than: "0.7.27") else {
+                    return "it was started by an agent-vm older than 0.7.27, which cannot take a folder away"
+                }
+                break
+            }
+        }
+        guard programs == 0 else {
+            return programs == 1 ? "a program still runs on it there" : "\(programs) programs still run on it there"
+        }
+        do {
+            let response = try request(ControlRequest(op: .unshare, path: project), path: box.controlSocketPath, timeout: shareTimeout)
+            return response.ok ? nil : response.error ?? "the box gave no reason"
+        } catch {
+            return box.isRunning ? "\(error)" : nil
+        }
+    }
+
     /// A connection to the guest daemon. Keep `control` open for as long as `guest` is in
     /// use: the supervisor closes the guest connection when `control` closes.
     /// With `project`, the supervisor shares it first (as `share` does) and keeps it shared,
