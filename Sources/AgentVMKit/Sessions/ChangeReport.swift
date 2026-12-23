@@ -12,6 +12,12 @@
 //
 // A session whose snapshot holds only the git folders is compared in those alone: every entry
 // named `.git` under the project and what is in it. Nothing else is walked, on either side.
+//
+// An agent may still be running while a report is made, and can exchange a folder for a symlink
+// at any moment. So nothing below the project folder is reached through a path that could be
+// pointed elsewhere: the walk opens each folder from its open parent by name, and what is
+// compared afterwards is opened from the open project folder with a rule that no part of the
+// path below it may be a symlink (`EntriesBelow`).
 
 import Darwin
 import Foundation
@@ -147,6 +153,73 @@ enum RelativePath {
     }
 }
 
+/// Reaches entries below a folder that an agent may be rearranging, without following a
+/// symlink anywhere below it. The folder's own path is the host's and is opened as it is.
+final class EntriesBelow {
+    private let root: Int32
+
+    /// How a folder is opened to reach entries in it by name: that needs the permission to
+    /// search it, as a path through it does, and not the one to list it.
+    static let folderFlags = O_SEARCH | O_CLOEXEC
+
+    /// nil when `path` cannot be opened as a folder.
+    init?(_ path: String) {
+        let descriptor = Darwin.open(path, Self.folderFlags)
+        guard descriptor >= 0 else {
+            return nil
+        }
+        root = descriptor
+    }
+
+    deinit {
+        close(root)
+    }
+
+    /// What lstat reports for the entry, or nil with errno set (ELOOP when a folder above it
+    /// is a symlink by now).
+    func status(_ relative: String) -> stat? {
+        var info = stat()
+        guard fstatat(root, relative, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 else {
+            return nil
+        }
+        return info
+    }
+
+    /// A descriptor for the entry, never for what a symlink at its name or above it points to;
+    /// -1 with errno set.
+    func open(_ relative: String, _ flags: Int32) -> Int32 {
+        return openat(root, relative, flags | O_NOFOLLOW_ANY | O_CLOEXEC)
+    }
+
+    /// Where the symlink at `relative` points.
+    func symlinkTarget(_ relative: String) -> String? {
+        // readlinkat has no rule against symlinks above the entry, so the folder holding it
+        // is opened under that rule first.
+        var holder = root
+        var name = relative
+        if let parent = RelativePath.parent(relative) {
+            holder = openat(root, parent, Self.folderFlags | O_NOFOLLOW_ANY)
+            guard holder >= 0 else {
+                return nil
+            }
+            name = String(decoding: relative.utf8.dropFirst(parent.utf8.count + 1), as: UTF8.self)
+        }
+        defer {
+            if holder != root {
+                close(holder)
+            }
+        }
+        return ChangeScanner.symlinkTarget(at: holder, name)
+    }
+
+    /// The APFS clone id of the file at `relative`.
+    func cloneID(_ relative: String) -> UInt64? {
+        return ChangeScanner.cloneID { request, buffer, size in
+            getattrlistat(root, relative, request, buffer, size, UInt(FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY | FSOPT_ATTR_CMN_EXTENDED))
+        }
+    }
+}
+
 enum ChangeScanner {
     /// The most changes in left-out paths a report lists.
     static let leftOutListed = 200
@@ -176,6 +249,9 @@ enum ChangeScanner {
         }
         let repositories = repositories(in: after)
         let nowSeconds = Int64(now.timeIntervalSince1970)
+        // nil when the project folder is gone or cannot be opened (by now: an agent can take
+        // its permissions away after the walk). Nothing is shown to be unchanged then.
+        let project = EntriesBelow(record.project)
 
         var changes: [Change] = []
         // Paths whose whole subtree one change already covers, with the count of entries inside.
@@ -221,10 +297,12 @@ enum ChangeScanner {
                     if let known = aboveGitFolders[current] {
                         changed = known
                     } else {
-                        var info = stat()
                         // One that cannot be examined proves nothing.
-                        changed = lstat(record.project + "/" + current, &info) != 0
-                            || changedSinceStart(Int64(info.st_ctimespec.tv_sec), Int64(info.st_ctimespec.tv_nsec))
+                        if let info = project?.status(current) {
+                            changed = changedSinceStart(Int64(info.st_ctimespec.tv_sec), Int64(info.st_ctimespec.tv_nsec))
+                        } else {
+                            changed = true
+                        }
                         aboveGitFolders[current] = changed
                     }
                     if changed {
@@ -235,8 +313,10 @@ enum ChangeScanner {
             return false
         }
 
-        func symlinkTarget(_ root: String, _ relative: String) -> String? {
-            return try? FileManager.default.destinationOfSymbolicLink(atPath: root + "/" + relative)
+        // In the snapshot, which no agent can reach, a path does. Read the same way as in the
+        // project, so that the two compare equal whatever bytes a target holds.
+        func snapshotSymlinkTarget(_ relative: String) -> String? {
+            return symlinkTarget(at: AT_FDCWD, session.snapshotPath + "/" + relative)
         }
 
         // Entries present now: added, retyped, modified, metadata changes.
@@ -245,7 +325,7 @@ enum ChangeScanner {
             if let root = coveringAncestor(of: path) {
                 coveringRoots[root, default: 0] += 1
                 // Still surface flagged entries inside an added or replaced folder.
-                let target = new.type == .symlink ? symlinkTarget(record.project, path) : nil
+                let target = new.type == .symlink ? project?.symlinkTarget(path) : nil
                 let flags = RiskRules.flags(for: path, kind: .added, type: new.type, mode: new.mode, previousMode: nil,
                                             symlinkTarget: target, linkCount: new.linkCount, repositories: repositories)
                 if flags.contains(where: { $0.severity != .info }) {
@@ -261,7 +341,7 @@ enum ChangeScanner {
             }
 
             guard let old = before[path] else {
-                let target = new.type == .symlink ? symlinkTarget(record.project, path) : nil
+                let target = new.type == .symlink ? project?.symlinkTarget(path) : nil
                 if new.type == .directory {
                     coveringRoots[path] = 0
                 }
@@ -270,7 +350,7 @@ enum ChangeScanner {
             }
 
             if old.type != new.type || new.unreadable || old.unreadable {
-                let target = new.type == .symlink ? symlinkTarget(record.project, path) : nil
+                let target = new.type == .symlink ? project?.symlinkTarget(path) : nil
                 if new.type == .directory || old.type == .directory {
                     coveringRoots[path] = 0
                 }
@@ -293,8 +373,8 @@ enum ChangeScanner {
                     changes.append(makeChange(repositories, path, .metadata, new: new, old: old, target: nil))
                 }
             case .symlink:
-                let newTarget = symlinkTarget(record.project, path)
-                if newTarget != symlinkTarget(session.snapshotPath, path) {
+                let newTarget = project?.symlinkTarget(path)
+                if newTarget != snapshotSymlinkTarget(path) {
                     changes.append(makeChange(repositories, path, .modified, new: new, old: old, target: newTarget))
                 }
             case .other:
@@ -304,10 +384,13 @@ enum ChangeScanner {
                 }
             case .file:
                 let snapshotFile = session.snapshotPath + "/" + path
-                let projectFile = record.project + "/" + path
                 var contentDiffers = new.size != old.size
-                if !contentDiffers && !sameClone(snapshotFile, projectFile) {
-                    contentDiffers = try !sameContents(snapshotFile, projectFile)
+                if !contentDiffers {
+                    if let project {
+                        contentDiffers = try !sameClone(snapshotFile, project, path) && !sameContents(snapshotFile, project, path)
+                    } else {
+                        contentDiffers = true
+                    }
                 }
                 if contentDiffers {
                     changes.append(makeChange(repositories, path, .modified, new: new, old: old, target: nil))
@@ -399,15 +482,14 @@ enum ChangeScanner {
                         break
                     }
                 }
-                var info = stat()
-                guard throughFolders, lstat(record.project + "/" + root, &info) == 0, let own = entryInfo(info, unreadable: false) else {
+                guard throughFolders, let info = project?.status(root), let own = entryInfo(info, unreadable: false) else {
                     continue
                 }
                 var entries = [root: own]
                 if own.type == .directory {
                     var inside: [String] = []
                     var rootUnreadable = false
-                    entries.merge(try walk(record.project + "/" + root, warnings: &inside, prefix: root + "/", rootUnreadable: &rootUnreadable)) { first, _ in first }
+                    entries.merge(try walk(record.project, inside: root, warnings: &inside, prefix: root + "/", rootUnreadable: &rootUnreadable)) { first, _ in first }
                     // Folders that could not be listed hide what is in them.
                     unexamined += inside.count + (rootUnreadable ? 1 : 0) + entries.values.filter(\.unreadable).count
                 }
@@ -426,7 +508,7 @@ enum ChangeScanner {
                     }
                     changedCount += 1
                     let change = makeChange(repositories, path, .added, new: entry, old: nil,
-                                            target: entry.type == .symlink ? symlinkTarget(record.project, path) : nil)
+                                            target: entry.type == .symlink ? project?.symlinkTarget(path) : nil)
                     switch change.highestSeverity {
                     case .high?: summary.leftOutFlaggedHigh = (summary.leftOutFlaggedHigh ?? 0) + 1
                     case .medium?: summary.leftOutFlaggedMedium = (summary.leftOutFlaggedMedium ?? 0) + 1
@@ -506,9 +588,9 @@ enum ChangeScanner {
         for folder in found.unsearched {
             warnings.append("\(folder) cannot be read, so git folders inside it were not examined")
         }
+        let below = EntriesBelow(root)
         for relative in found.found {
-            var status = stat()
-            guard lstat(root + "/" + relative, &status) == 0 else {
+            guard let status = below?.status(relative) else {
                 // Gone since it was found; anything else (its folder lists its entries but
                 // does not let them be examined) is said, since it then looks deleted.
                 if errno != ENOENT {
@@ -524,7 +606,7 @@ enum ChangeScanner {
                 do {
                     // A git folder that cannot be listed or searched is replaced as a whole,
                     // like any unreadable folder; otherwise its entries would look deleted.
-                    inside = try walk(root + "/" + relative, warnings: &warnings, prefix: relative + "/", rootUnreadable: &entry.unreadable)
+                    inside = try walk(root, inside: relative, warnings: &warnings, prefix: relative + "/", rootUnreadable: &entry.unreadable)
                 } catch {
                     warnings.append("\(relative) could not be examined: \(error)")
                     entry.unreadable = true
@@ -567,60 +649,319 @@ enum ChangeScanner {
         return try walk(root, warnings: &warnings, prefix: prefix, excluding: excluding, rootUnreadable: &rootUnreadable)
     }
 
-    /// The same, and sets `rootUnreadable` when `root` itself cannot be listed or does not let
-    /// its entries be examined (the walk records no entry for its root). An entry whose path is
-    /// in `excluding` is left out, and so is what is in it.
-    static func walk(_ root: String, warnings: inout [String], prefix: String, excluding: Set<String> = [], rootUnreadable: inout Bool) throws -> [String: TreeEntryInfo] {
-        var entries: [String: TreeEntryInfo] = [:]
-        guard let rootCopy = strdup(root) else {
-            throw AgentVMError.system(operation: "walk \(root)", code: ENOMEM)
+    /// Where the symlink `name` in the open folder `folder` points (AT_FDCWD for a path).
+    static func symlinkTarget(at folder: Int32, _ name: String) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = readlinkat(folder, name, &buffer, buffer.count)
+        guard length >= 0 else {
+            return nil
         }
-        defer { free(rootCopy) }
-        var roots: [UnsafeMutablePointer<CChar>?] = [rootCopy, nil]
-        guard let tree = fts_open(&roots, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
+        return String(decoding: buffer[..<length].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    /// One entry of a folder a walk reads, as the folder's listing describes it.
+    private struct WalkEntry {
+        let name: String
+        /// nil when the listing does not say (enough): the entry itself is asked then.
+        let status: stat?
+    }
+
+    /// A folder of a walk whose entries are not all visited yet.
+    private struct WalkFrame {
+        /// -1 while the walk is below it and it is too deep to be held open (`walkFoldersOpen`).
+        var folder: Int32
+        let device: dev_t
+        let inode: UInt64
+        /// Its path below the walk's root; "" for the root.
+        let relative: String
+        let entries: [WalkEntry]
+        var index = 0
+    }
+
+    private static let walkFolderFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
+
+    /// How many folders above the one being read a walk holds open, from its root down. A
+    /// deeper one is opened again when the walk is back at it, which costs time and fails when
+    /// it was moved meanwhile, so this covers what a project usually has.
+    private static let walkFoldersOpen = 16
+
+    /// The same, and sets `rootUnreadable` when the walk's root cannot be listed or does not
+    /// let its entries be examined (the walk records no entry for its root). An entry whose
+    /// path is in `excluding` is left out, and so is what is in it.
+    ///
+    /// The walk's root is `root`, or with `inside` the folder at that path below `root`,
+    /// which is then reached without following a symlink in `inside`. Every folder is opened
+    /// from its open parent by name and never through a symlink, so a folder exchanged for a
+    /// symlink while the walk runs is recorded as what it is by then and not entered: the
+    /// result never holds an entry from outside the root. The number of folders held open is
+    /// limited (`walkFoldersOpen`), so the depth of the tree does not matter.
+    ///
+    /// An entry whose path is longer than a path may be (PATH_MAX) is not examined, and its
+    /// folder is marked as one that could not be read, as when the walk went by full paths:
+    /// what the report compares afterwards is reached by path.
+    static func walk(_ root: String, inside: String = "", warnings: inout [String], prefix: String, excluding: Set<String> = [], rootUnreadable: inout Bool) throws -> [String: TreeEntryInfo] {
+        var entries: [String: TreeEntryInfo] = [:]
+        let top: Int32
+        if inside.isEmpty {
+            top = open(root, walkFolderFlags | O_NOFOLLOW)
+        } else {
+            let base = open(root, EntriesBelow.folderFlags)
+            guard base >= 0 else {
+                return entries
+            }
+            top = openat(base, inside, walkFolderFlags | O_NOFOLLOW_ANY)
+            let code = errno
+            close(base)
+            errno = code
+        }
+        guard top >= 0 else {
+            // A root that is not there, or is no folder, has no entries. One that is there and
+            // cannot be opened, whatever the reason, may have some.
+            if errno != ENOENT, errno != ENOTDIR, errno != ELOOP {
+                rootUnreadable = true
+            }
+            return entries
+        }
+        defer { close(top) }
+        var info = stat()
+        guard fstat(top, &info) == 0 else {
             throw AgentVMError.system(operation: "walk \(root)", code: errno)
         }
-        defer { fts_close(tree) }
+        let device = info.st_dev
+        let rootLength = root.utf8.count + (inside.isEmpty ? 0 : 1 + inside.utf8.count)
+        guard let listed = try? walkEntries(of: top, name: root) else {
+            rootUnreadable = true
+            return entries
+        }
+        var frames = [WalkFrame(folder: top, device: device, inode: info.st_ino, relative: "", entries: listed)]
+        defer {
+            for frame in frames.dropFirst() where frame.folder >= 0 {
+                close(frame.folder)
+            }
+        }
 
-        // In bytes: a Character count would swallow a combining mark at the start of a name
-        // together with the "/" before it.
-        let prefixLength = root.utf8.count + (root.hasSuffix("/") ? 0 : 1)
-        while let entry = fts_read(tree) {
-            let info = Int32(entry.pointee.fts_info)
-            if entry.pointee.fts_level == 0 || info == FTS_DP {
-                if entry.pointee.fts_level == 0, info == FTS_DNR {
-                    rootUnreadable = true
+        // The folder holding an entry that cannot be examined is replaced as a whole, like an
+        // unreadable one; otherwise its entries would look deleted.
+        func markUnreadable(_ frame: WalkFrame) {
+            if frame.relative.isEmpty {
+                rootUnreadable = true
+            } else {
+                entries[prefix + frame.relative]?.unreadable = true
+            }
+        }
+
+        while let last = frames.indices.last {
+            guard frames[last].index < frames[last].entries.count else {
+                // This folder is done: back to the one it is in.
+                let done = frames.removeLast()
+                guard !frames.isEmpty else {
+                    break
                 }
+                var from = done.folder
+                while let parent = frames.indices.last, frames[parent].folder < 0 {
+                    let reopened = reopen(frames[parent], from: from, root: top)
+                    if reopened >= 0 {
+                        frames[parent].folder = reopened
+                        break
+                    }
+                    // Moved or removed while the walk was below it: what else it holds
+                    // cannot be read any more.
+                    let lost = frames.removeLast()
+                    warnings.append("\(prefix + lost.relative) was moved or removed while it was examined")
+                    entries[prefix + lost.relative]?.unreadable = true
+                    from = -1
+                }
+                close(done.folder)
                 continue
             }
-            let relative = prefix + String(cString: entry.pointee.fts_path + prefixLength)
+            let frame = frames[last]
+            let name = frame.entries[frame.index].name
+            let listed = frame.entries[frame.index].status
+            frames[last].index += 1
+            let below = frame.relative.isEmpty ? name : frame.relative + "/" + name
+            let relative = prefix + below
             if !excluding.isEmpty, excluding.contains(relative) {
-                fts_set(tree, entry, FTS_SKIP)
                 continue
             }
-            guard info != FTS_NS, info != FTS_ERR, let status = entry.pointee.fts_statp?.pointee else {
-                warnings.append("\(relative) could not be examined: \(String(cString: strerror(entry.pointee.fts_errno)))")
-                // A folder that lists its entries but does not let them be examined (no search
-                // permission) is replaced as a whole, like an unreadable one; otherwise its
-                // entries would look deleted.
-                if let parent = entry.pointee.fts_parent, parent.pointee.fts_level > 0,
-                   let parentRelative = RelativePath.parent(relative) {
-                    entries[parentRelative]?.unreadable = true
-                } else if entry.pointee.fts_level == 1 {
-                    rootUnreadable = true
+            guard rootLength + 1 + below.utf8.count < Int(PATH_MAX) else {
+                warnings.append("\(relative) could not be examined: \(String(cString: strerror(ENAMETOOLONG)))")
+                markUnreadable(frame)
+                continue
+            }
+            var status = listed ?? stat()
+            if listed == nil, fstatat(frame.folder, name, &status, AT_SYMLINK_NOFOLLOW) != 0 {
+                let code = errno
+                // Gone since the folder was listed: not an entry any more.
+                if code != ENOENT {
+                    warnings.append("\(relative) could not be examined: \(String(cString: strerror(code)))")
+                    markUnreadable(frame)
                 }
                 continue
             }
-            guard let found = entryInfo(status, unreadable: info == FTS_DNR) else {
+            // A folder on another mounted volume is recorded and not entered.
+            guard status.st_mode & S_IFMT == S_IFDIR, status.st_dev == device else {
+                if let found = entryInfo(status, unreadable: false) {
+                    entries[relative] = found
+                }
                 continue
             }
-            entries[relative] = found
+            let child = openat(frame.folder, name, walkFolderFlags | O_NOFOLLOW)
+            var inside: [WalkEntry]?
+            var opened = stat()
+            // What was opened is what is listed, whatever sat at the name a moment ago. (fstat
+            // on an open folder works even when an ACL on it makes lstat fail.)
+            if child >= 0, fstat(child, &opened) == 0 {
+                status = opened
+                inside = opened.st_dev == device ? try? walkEntries(of: child, name: relative) : []
+            }
+            entries[relative] = entryInfo(status, unreadable: inside == nil)
+            guard let inside, !inside.isEmpty else {
+                if child >= 0 {
+                    close(child)
+                }
+                continue
+            }
+            if last >= walkFoldersOpen {
+                close(frames[last].folder)
+                frames[last].folder = -1
+            }
+            frames.append(WalkFrame(folder: child, device: status.st_dev, inode: status.st_ino, relative: below, entries: inside))
         }
         return entries
     }
 
-    /// Byte-for-byte comparison of two regular files, without following symlinks.
-    static func sameContents(_ first: String, _ second: String) throws -> Bool {
+    /// The entries of the open folder, which must not have been read from yet: with their status
+    /// from getattrlistbulk(2), as fts(3) gets it. That is one call for many entries; it says
+    /// what an entry was when it was listed, so one removed a moment later is no error; and it
+    /// needs no permission from the entry, so one whose ACL denies reading its attributes or its
+    /// security (lstat fails on it, and an agent can plant it) is described like any other. It
+    /// does need the permission to search the folder: without that, only the names are listed.
+    private static func walkEntries(of folder: Int32, name: String) throws -> [WalkEntry] {
+        if let entries = entriesWithStatus(of: folder) {
+            return entries
+        }
+        lseek(folder, 0, SEEK_SET)
+        return try FileSystem.entries(of: folder, name: name).map { WalkEntry(name: $0.name, status: nil) }
+    }
+
+    /// nil when getattrlistbulk does not list the whole folder.
+    private static func entriesWithStatus(of folder: Int32) -> [WalkEntry]? {
+        var result: [WalkEntry] = []
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(bitPattern: ATTR_CMN_ERROR) | attrgroup_t(ATTR_CMN_NAME)
+            | attrgroup_t(ATTR_CMN_DEVID) | attrgroup_t(ATTR_CMN_OBJTYPE) | attrgroup_t(ATTR_CMN_CHGTIME)
+            | attrgroup_t(ATTR_CMN_ACCESSMASK) | attrgroup_t(ATTR_CMN_FLAGS)
+        request.dirattr = attrgroup_t(ATTR_DIR_LINKCOUNT) | attrgroup_t(ATTR_DIR_MOUNTSTATUS) | attrgroup_t(ATTR_DIR_DATALENGTH)
+        request.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT) | attrgroup_t(ATTR_FILE_DATALENGTH)
+        let size = 64 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 8)
+        defer { buffer.deallocate() }
+        while true {
+            let count = getattrlistbulk(folder, &request, buffer, size, 0)
+            guard count > 0 else {
+                return count == 0 ? result : nil
+            }
+            var record = UnsafeRawPointer(buffer)
+            for _ in 0..<count {
+                guard let entry = walkEntry(record) else {
+                    return nil
+                }
+                result.append(entry)
+                record += Int(record.loadUnaligned(as: UInt32.self))
+            }
+        }
+    }
+
+    /// One record of getattrlistbulk: its length, which attributes were returned, then those
+    /// attributes in the order of their bits (but the error first), each 4-byte aligned. nil
+    /// when it does not even name its entry.
+    private static func walkEntry(_ record: UnsafeRawPointer) -> WalkEntry? {
+        var field = record + MemoryLayout<UInt32>.size
+        func take<Value>(_ type: Value.Type) -> Value {
+            defer { field += MemoryLayout<Value>.size }
+            return field.loadUnaligned(as: type)
+        }
+        let returned = take(attribute_set_t.self)
+        func has(_ attribute: Int32) -> Bool {
+            return returned.commonattr & attrgroup_t(bitPattern: attribute) != 0
+        }
+        let failed = has(ATTR_CMN_ERROR) && take(UInt32.self) != 0
+        guard has(ATTR_CMN_NAME) else {
+            return nil
+        }
+        let nameField = field
+        let name = String(cString: (nameField + Int(take(attrreference_t.self).attr_dataoffset)).assumingMemoryBound(to: CChar.self))
+        guard !failed, has(ATTR_CMN_DEVID), has(ATTR_CMN_OBJTYPE), has(ATTR_CMN_CHGTIME), has(ATTR_CMN_ACCESSMASK), has(ATTR_CMN_FLAGS) else {
+            return WalkEntry(name: name, status: nil)
+        }
+        var info = stat()
+        info.st_dev = take(dev_t.self)
+        let type: mode_t
+        switch take(UInt32.self) {
+        case UInt32(VREG.rawValue): type = S_IFREG
+        case UInt32(VDIR.rawValue): type = S_IFDIR
+        case UInt32(VLNK.rawValue): type = S_IFLNK
+        case UInt32(VSOCK.rawValue): type = S_IFSOCK
+        case UInt32(VFIFO.rawValue): type = S_IFIFO
+        case UInt32(VCHR.rawValue): type = S_IFCHR
+        case UInt32(VBLK.rawValue): type = S_IFBLK
+        default: return WalkEntry(name: name, status: nil)
+        }
+        info.st_ctimespec = take(timespec.self)
+        info.st_mode = type | mode_t(truncatingIfNeeded: take(UInt32.self) & 0o7777)
+        info.st_flags = take(UInt32.self)
+        if type == S_IFDIR {
+            let wanted = attrgroup_t(ATTR_DIR_LINKCOUNT) | attrgroup_t(ATTR_DIR_MOUNTSTATUS) | attrgroup_t(ATTR_DIR_DATALENGTH)
+            guard returned.dirattr & wanted == wanted else {
+                return WalkEntry(name: name, status: nil)
+            }
+            info.st_nlink = nlink_t(truncatingIfNeeded: take(UInt32.self))
+            // The listing describes the folder under a mounted volume, not the volume.
+            guard take(UInt32.self) & UInt32(DIR_MNTSTATUS_MNTPOINT) == 0 else {
+                return WalkEntry(name: name, status: nil)
+            }
+            info.st_size = take(off_t.self)
+        } else {
+            let wanted = attrgroup_t(ATTR_FILE_LINKCOUNT) | attrgroup_t(ATTR_FILE_DATALENGTH)
+            guard returned.fileattr & wanted == wanted else {
+                return WalkEntry(name: name, status: nil)
+            }
+            info.st_nlink = nlink_t(truncatingIfNeeded: take(UInt32.self))
+            info.st_size = take(off_t.self)
+        }
+        return WalkEntry(name: name, status: info)
+    }
+
+    /// Opens the folder of `frame` again after the walk of a folder in it: through ".." of
+    /// that folder (`from`, or -1 when there is none), or failing that by its path below the
+    /// walk's root with no symlink followed. Either way it must be the same folder as before:
+    /// the tree may have been rearranged meanwhile, and the walk must not go on somewhere
+    /// else. -1 when it cannot be had.
+    private static func reopen(_ frame: WalkFrame, from: Int32, root: Int32) -> Int32 {
+        var info = stat()
+        if from >= 0 {
+            let above = openat(from, "..", walkFolderFlags)
+            if above >= 0 {
+                if fstat(above, &info) == 0, info.st_dev == frame.device, info.st_ino == frame.inode {
+                    return above
+                }
+                close(above)
+            }
+        }
+        let again = openat(root, frame.relative, walkFolderFlags | O_NOFOLLOW_ANY)
+        if again >= 0 {
+            if fstat(again, &info) == 0, info.st_dev == frame.device, info.st_ino == frame.inode {
+                return again
+            }
+            close(again)
+        }
+        return -1
+    }
+
+    /// Byte-for-byte comparison of the snapshot's regular file at the path `first` with the
+    /// project's at `relative`, without following symlinks.
+    static func sameContents(_ first: String, _ project: EntriesBelow, _ relative: String) throws -> Bool {
         let a = open(first, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard a >= 0 else {
             // The snapshot keeps a file nobody can read as it was, unreadable.
@@ -631,7 +972,7 @@ enum ChangeScanner {
         }
         defer { close(a) }
         // O_NONBLOCK: an agent still running could swap the file for a FIFO, whose open blocks.
-        let b = open(second, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        let b = project.open(relative, O_RDONLY | O_NONBLOCK)
         guard b >= 0 else {
             // An unreadable file cannot be shown to be unchanged.
             return false
@@ -667,14 +1008,18 @@ enum ChangeScanner {
     /// True when both regular files are clones sharing the same data (the same APFS clone id):
     /// then their contents are equal without reading them. Writing to either clone gives it a
     /// new clone id.
-    static func sameClone(_ first: String, _ second: String) -> Bool {
-        guard let a = cloneID(first), let b = cloneID(second) else {
+    static func sameClone(_ first: String, _ project: EntriesBelow, _ relative: String) -> Bool {
+        let snapshot = cloneID { request, buffer, size in
+            getattrlist(first, request, buffer, size, UInt32(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED))
+        }
+        guard let a = snapshot, let b = project.cloneID(relative) else {
             return false
         }
         return a == b
     }
 
-    private static func cloneID(_ path: String) -> UInt64? {
+    /// The clone id that `fetch` (getattrlist or getattrlistat on one file) returns.
+    static func cloneID(_ fetch: (UnsafeMutableRawPointer, UnsafeMutableRawPointer, Int) -> Int32) -> UInt64? {
         var request = attrlist()
         request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
         request.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
@@ -682,7 +1027,7 @@ enum ChangeScanner {
         // u_int32_t length, attribute_set_t returned (5 x u_int32_t), then the u_int64_t clone id.
         var buffer = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
         let status = withUnsafeMutableBytes(of: &buffer) { raw in
-            getattrlist(path, &request, raw.baseAddress, raw.count, UInt32(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED))
+            withUnsafeMutablePointer(to: &request) { fetch(UnsafeMutableRawPointer($0), raw.baseAddress!, raw.count) }
         }
         guard status == 0 else {
             return nil

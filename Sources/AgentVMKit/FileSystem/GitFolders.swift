@@ -37,11 +37,31 @@ extension FileSystem {
         guard lstat(root, &rootInfo) == 0 else {
             throw AgentVMError.system(operation: "stat \(root)", code: errno)
         }
-        // Folders still to list, relative to the root ("" is the root).
+        // Folders still to list, relative to the root ("" is the root, which comes first). The
+        // others are opened from the open root with no symlink followed: an agent may be
+        // running, and could exchange a folder above one of them for a symlink meanwhile.
         var pending = [""]
+        var top: Int32 = -1
+        defer {
+            if top >= 0 {
+                close(top)
+            }
+        }
         while let folder = pending.popLast() {
             let path = folder.isEmpty ? root : root + "/" + folder
-            let descriptor = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            let descriptor: Int32
+            if folder.isEmpty {
+                descriptor = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                if descriptor >= 0 {
+                    top = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
+                }
+            } else if path.utf8.count < Int(PATH_MAX) {
+                descriptor = openat(top, folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            } else {
+                // What is found is cloned and compared by path.
+                descriptor = -1
+                errno = ENAMETOOLONG
+            }
             guard descriptor >= 0 else {
                 switch errno {
                 case ENOENT, ENOTDIR, ELOOP:
