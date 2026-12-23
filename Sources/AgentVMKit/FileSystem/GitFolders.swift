@@ -133,6 +133,12 @@ extension FileSystem {
     /// git folder too deep for a path is among the unsearched. A failed clone leaves no
     /// destination behind.
     ///
+    /// Each is reached from the open `source` with no symlink followed, as the search reaches
+    /// it: an agent may be running, and a folder above a git folder that it exchanges for a
+    /// symlink after the search must not bring a git folder from elsewhere into the snapshot.
+    /// Such a git folder is left out and named among the unsearched: it may be back under its
+    /// name later, and would then read as added with nothing to say why.
+    ///
     /// `progress` is called now and then with the number of entries listed and cloned so far.
     /// What it throws stops the clone, which then leaves no destination either.
     static func cloneGitFolders(_ source: String, to destination: String, progress: ((Int) throws -> Void)? = nil) throws -> GitEntries {
@@ -140,13 +146,45 @@ extension FileSystem {
             throw AgentVMError.system(operation: "clone \(source) to \(destination)", code: EEXIST)
         }
         var entries = try gitEntries(under: source, progress: progress)
+        let top = open(source, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard top >= 0 else {
+            throw AgentVMError.system(operation: "open \(source)", code: errno)
+        }
+        defer { close(top) }
         try makeDirectory(destination)
         do {
             var kept: [String] = []
             var met = entries.listed
             for relative in entries.found {
+                // What is in the snapshot is compared and put back by path, on both sides.
+                guard max(source.utf8.count, destination.utf8.count) + 1 + relative.utf8.count < Int(PATH_MAX) else {
+                    entries.unsearched.append(relative)
+                    continue
+                }
+                let components = RelativePath.components(relative)
+                guard let name = components.last.map(String.init) else {
+                    continue
+                }
+                // The folder that holds it. Search permission is all the clone needs there.
+                let above = components.dropLast().joined(separator: "/")
+                let holder = above.isEmpty ? fcntl(top, F_DUPFD_CLOEXEC, 0)
+                                           : openat(top, above, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                guard holder >= 0 else {
+                    switch errno {
+                    case ENOENT:
+                        // Gone since it was found.
+                        continue
+                    case ENOTDIR, ELOOP:
+                        // A folder above it is a symlink or a file by now.
+                        entries.unsearched.append(relative)
+                        continue
+                    default:
+                        throw AgentVMError.system(operation: "open \(source)/\(above)", code: errno)
+                    }
+                }
+                defer { close(holder) }
                 var folder = destination
-                for component in RelativePath.components(relative).dropLast() {
+                for component in components.dropLast() {
                     folder += "/" + component
                     if mkdir(folder, 0o700) != 0, errno != EEXIST {
                         throw AgentVMError.system(operation: "create folder \(folder)", code: errno)
@@ -154,7 +192,7 @@ extension FileSystem {
                 }
                 var metHere = 0
                 do {
-                    try cloneTree(source + "/" + relative, to: destination + "/" + relative) { count in
+                    try cloneTree(at: holder, name, to: destination + "/" + relative) { count in
                         metHere = count
                         try progress?(met + count)
                     }
@@ -168,7 +206,7 @@ extension FileSystem {
                     // Left out only when it is gone since it was found: a git folder missing
                     // from the snapshot for another reason would later read as added.
                     var info = stat()
-                    guard lstat(source + "/" + relative, &info) != 0, errno == ENOENT else {
+                    guard fstatat(holder, name, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
                         throw error
                     }
                     continue

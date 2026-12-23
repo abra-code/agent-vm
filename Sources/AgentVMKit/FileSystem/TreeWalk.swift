@@ -122,17 +122,25 @@ extension FileSystem {
     /// `excluding`: paths relative to `source` left out, whatever they are (an entry at that
     /// path is not copied, and a folder there not entered).
     static func cloneTree(_ source: String, to destination: String, excluding: Set<String> = [], progress: ((Int) throws -> Void)? = nil) throws {
+        try cloneTree(at: AT_FDCWD, source, to: destination, excluding: excluding, progress: progress)
+    }
+
+    /// `cloneTree` for the entry `name` of the open folder `parent`: nothing above the entry is
+    /// looked up by path, so a folder above it that was exchanged for a symlink since `parent`
+    /// was opened leads nowhere else. `destination` is a path, as before.
+    static func cloneTree(at parent: Int32, _ name: String, to destination: String, excluding: Set<String> = [],
+                          progress: ((Int) throws -> Void)? = nil) throws {
         guard !exists(destination) else {
-            throw AgentVMError.system(operation: "clone \(source) to \(destination)", code: EEXIST)
+            throw AgentVMError.system(operation: "clone \(name) to \(destination)", code: EEXIST)
         }
         do {
-            try cloneNew(source, to: destination, excluding: excluding, progress: progress)
+            try cloneNew(at: parent, name, to: destination, excluding: excluding, progress: progress)
         } catch {
             try? removeTree(destination)
             guard case let AgentVMError.system(detail, code) = error else {
                 throw error
             }
-            throw AgentVMError.system(operation: "clone \(source) to \(destination) (\(detail))", code: code)
+            throw AgentVMError.system(operation: "clone \(name) to \(destination) (\(detail))", code: code)
         }
     }
 
@@ -149,19 +157,22 @@ extension FileSystem {
         var index = 0
     }
 
-    private static func cloneNew(_ source: String, to destination: String, excluding: Set<String>, progress: ((Int) throws -> Void)?) throws {
+    private static func cloneNew(at parent: Int32, _ source: String, to destination: String, excluding: Set<String>,
+                                 progress: ((Int) throws -> Void)?) throws {
         var info = stat()
         var saved: SavedEntry?
-        if lstat(source, &info) != 0 {
+        if fstatat(parent, source, &info, AT_SYMLINK_NOFOLLOW) != 0 {
             guard errno == EACCES else {
                 throw AgentVMError.system(operation: "stat", code: errno)
             }
-            let opened = try unlockEntry(source)
+            // An ACL that denies even this. In an open folder the entry is opened up by its
+            // identity, as an entry inside a tree is: its path would be looked up again.
+            let opened = try unlockEntry(parent == AT_FDCWD ? source : identityPath(of: source, in: parent))
             info = opened.info
             saved = opened
         }
         guard isDirectory(info) else {
-            try cloneEntry(at: AT_FDCWD, source, to: AT_FDCWD, destination, info: info, saved: saved)
+            try cloneEntry(at: parent, source, to: AT_FDCWD, destination, info: info, saved: saved)
             // Inside a tree an entry that is gone or holds no content is left out; here it is
             // all there was to clone, and the caller counts on the destination.
             guard exists(destination) else {
@@ -172,7 +183,7 @@ extension FileSystem {
         var frames: [CloneFrame] = []
         var met = 0
         do {
-            try enter(at: AT_FDCWD, source, to: AT_FDCWD, destination, info: info, saved: saved, list: true, frames: &frames)
+            try enter(at: parent, source, to: AT_FDCWD, destination, info: info, saved: saved, list: true, frames: &frames)
             while let top = frames.indices.last {
                 if frames[top].index < frames[top].entries.count {
                     let entry = frames[top].entries[frames[top].index]
@@ -204,6 +215,28 @@ extension FileSystem {
             abandon(&frames)
             throw error
         }
+    }
+
+    /// The identity path of the entry `name` in the open folder `parent`, found by listing the
+    /// folder: for an entry whose ACL denies even its status. The entry's volume is its
+    /// folder's, unless it is a mount point, which no ACL of the tree can make unreadable this
+    /// way.
+    private static func identityPath(of name: String, in parent: Int32) throws -> String {
+        var parentInfo = stat()
+        guard fstat(parent, &parentInfo) == 0 else {
+            throw AgentVMError.system(operation: "stat the folder of \(name)", code: errno)
+        }
+        // `parent` may be open for reaching its entries only; listing takes a descriptor of
+        // its own.
+        let listing = openat(parent, ".", folderFlags)
+        guard listing >= 0 else {
+            throw AgentVMError.system(operation: "list the folder of \(name)", code: errno)
+        }
+        defer { close(listing) }
+        guard let listed = try entries(of: listing, name: name).first(where: { $0.name == name }) else {
+            throw AgentVMError.system(operation: "stat \(name)", code: ENOENT)
+        }
+        return pathByIdentity(device: parentInfo.st_dev, inode: listed.inode)
     }
 
     /// Creates the folder `name` in `destination`, opens it and its source, and makes the pair
