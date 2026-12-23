@@ -3,6 +3,15 @@
 
 Run AI agents and their tools inside disposable virtual machines on your Mac, running macOS or Linux, so a mistaken, prompt-injected or malicious agent cannot reach the rest of your Mac.
 
+**[See how AgentVM works - an interactive presentation](https://abracode.com/Projects/AgentVM/)**
+
+<a href="https://abracode.com/Projects/AgentVM/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://abracode.com/Projects/AgentVM/images/poster-dark.png">
+    <img src="https://abracode.com/Projects/AgentVM/images/poster-light.png" alt="AgentVM at a glance">
+  </picture>
+</a>
+
 ## What it does
 
 An AI coding agent (Claude Code, Codex, opencode, or any tool an agent drives) runs inside a virtual machine - a "box" - instead of directly on your Mac. A box runs macOS, or Linux (Debian or Ubuntu) when the work does not need a Mac: a Linux box starts in about 3 seconds and its image takes 2 GB instead of 30 ([Docs/linux-boxes.md](Docs/linux-boxes.md)).
