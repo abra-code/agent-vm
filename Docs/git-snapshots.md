@@ -103,7 +103,7 @@ Undo puts the git folder back and leaves the working files alone, so the two no 
 
 Precautions, in this order:
 
-1. **Stop the agent first.** A program still running in the box can change the folder again while or after the undo runs.
+1. **Stop the agent first.** A program still running in the box can change the folder again while or after the undo runs. `session undo` refuses while a box runs a program on the folder, and takes the folder away from a box that only still shares it.
 2. **Look before you clean up:** `git status`, then `git diff`. Do not start with `git restore .`, `git checkout .`, `git reset --hard` or `git clean`. Each of them overwrites or removes working files, and working files are exactly what this snapshot cannot give back: they would take the agent's uncommitted work and your own with it. (`git stash` keeps what it takes away, but mixes the agent's work with yours in one stash.)
 3. **Discard changes path by path** once you know what they are (`git restore path/to/file`), not for the whole tree.
 4. **Take stashes of your own back** with `git stash pop` when you are done, if you stashed before the session.

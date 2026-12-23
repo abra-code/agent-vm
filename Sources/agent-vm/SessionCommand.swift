@@ -444,6 +444,14 @@ struct SessionCommand: ParsableCommand {
                 What the snapshot left out (`session exclusions`, `session start --exclude`) is \
                 not restored: it stays as the agent left it, --path inside it is refused, and \
                 so is --whole-tree, which would take it out of the project.
+
+                A running box that still shares the project has it taken away first, when no \
+                program runs on it there. While one does, the undo is refused: what the box \
+                changes afterwards would not be put back. --force undoes regardless and says \
+                which box still has the folder. --whole-tree is refused while any box shares \
+                the project, read only too, forced or not: the swap would pull the folder from \
+                under the box's programs. A running box that does not answer stops the undo \
+                too, unless --force.
                 """)
 
         @Argument(help: "The session id.")
@@ -455,6 +463,9 @@ struct SessionCommand: ParsableCommand {
         @Flag(name: .long, help: "Swap the whole project folder instead of restoring changed files.")
         var wholeTree = false
 
+        @Flag(name: .long, help: "Undo although a running box still shares the project for writing.")
+        var force = false
+
         @OptionGroup var options: StoreOptions
 
         func validate() throws {
@@ -464,6 +475,7 @@ struct SessionCommand: ParsableCommand {
         }
 
         func run() throws {
+            try releaseFromBoxes()
             let outcome = try options.store.undo(id: id, mode: wholeTree ? .wholeTree : .changedFiles, paths: path.isEmpty ? nil : path)
             let session = outcome.session
             if options.json {
@@ -479,6 +491,38 @@ struct SessionCommand: ParsableCommand {
             }
             if !outcome.isComplete {
                 throw ExitCode(1)
+            }
+        }
+
+        /// Takes the session's project away from the running boxes that share it with no
+        /// program on it, and refuses the undo while a box still has it (ProjectHolders).
+        /// A session that cannot be undone anyway is left to `undo`, which says why.
+        private func releaseFromBoxes() throws {
+            guard let session = try? options.store.session(id: id), session.record.state == .active || session.record.state == .ended else {
+                return
+            }
+            // Nor is a folder taken away for a swap that `undo` refuses for this kind of session.
+            if wholeTree, session.record.scope != nil || session.record.excluded?.isEmpty == false {
+                return
+            }
+            let project = session.record.project
+            let boxes = try options.boxStore.list().boxes
+            let unreadable = ProjectHolders.unreadable(in: options.boxStore, listed: boxes)
+            let quoted: (String) -> String = { Printable.line($0, limit: 1024) }
+            // Asked first, taken second: an undo that is refused has taken no folder away.
+            let asked = ProjectHolders.release(project, from: boxes, readOnlyToo: wholeTree, take: false) + unreadable
+            if let refusal = ProjectHolders.refusal(asked, wholeTree: wholeTree, forced: force, quoted: quoted) {
+                throw AgentVMError.supervisorRefused("session \(id) is not undone: \(refusal)")
+            }
+            let holders = ProjectHolders.release(project, from: boxes, readOnlyToo: wholeTree, taken: { box, folder in
+                Stderr.write("Took \(quoted(folder)) away from box \(box), where no program ran on it\n")
+            }) + unreadable
+            // A program started meanwhile, or a box that would not give the folder up.
+            if let refusal = ProjectHolders.refusal(holders, wholeTree: wholeTree, forced: force, quoted: quoted) {
+                throw AgentVMError.supervisorRefused("session \(id) is not undone: \(refusal)")
+            }
+            for holder in holders {
+                Stderr.write("warning: \(holder.described(quoted: quoted)); what it changes from now on is not put back\n")
             }
         }
 
