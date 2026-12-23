@@ -133,6 +133,71 @@ import Testing
         #expect(scan.notes == ["1 folder could not be read and was not looked into"])
     }
 
+    /// The project is the agent's to change, so a .gitignore is read only as a regular file of
+    /// limited size, reached through no link, and a FIFO in its place is not waited on.
+    @Test func aGitignoreIsReadOnlyAsASmallRegularFile() throws {
+        let scratch = try Scratch()
+        try scratch.write("outside.txt", "Private/\n")
+        try scratch.write("real/.gitignore", "Private/\n")
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "real")?.patterns == ["Private/"])
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "missing") == nil)
+
+        // A symbolic link at the name
+        try FileManager.default.createDirectory(atPath: scratch.path("linked"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: scratch.path("linked/.gitignore"), withDestinationPath: scratch.path("outside.txt"))
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "linked") == nil)
+
+        // A symbolic link in place of its folder
+        try FileManager.default.createSymbolicLink(atPath: scratch.path("alias"), withDestinationPath: scratch.path("real"))
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "alias") == nil)
+
+        // A FIFO: nobody writes to it, so a read that waited would never return. Read first on
+        // a thread of its own, so that such a read fails this test and does not hang the run.
+        let project = scratch.project.path
+        let pipe = scratch.path("pipe/.gitignore")
+        try FileManager.default.createDirectory(atPath: scratch.path("pipe"), withIntermediateDirectories: true)
+        try #require(mkfifo(pipe, 0o600) == 0)
+        let finished = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            _ = SessionScan.IgnoreFile.read(project: project, folder: "pipe")
+            finished.signal()
+        }
+        let returned = finished.wait(timeout: .now() + 10) == .success
+        if !returned {
+            // A writer that comes and goes lets the waiting thread end.
+            close(open(pipe, O_WRONLY | O_NONBLOCK))
+        }
+        try #require(returned, "reading a FIFO named .gitignore waits for a writer")
+        #expect(SessionScan.IgnoreFile.read(project: project, folder: "pipe") == nil)
+
+        // A folder with the name
+        try FileManager.default.createDirectory(atPath: scratch.path("folder/.gitignore"), withIntermediateDirectories: true)
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "folder") == nil)
+
+        // The size limit: one byte below it is read, at it the file is left alone
+        let line = "Private/\n"
+        let limit = SessionScan.IgnoreFile.maximumBytes
+        try scratch.write("fits/.gitignore", line + String(repeating: "#", count: limit - line.utf8.count - 1))
+        try scratch.write("large/.gitignore", line + String(repeating: "#", count: limit - line.utf8.count))
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "fits")?.patterns == ["Private/"])
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "large") == nil)
+
+        // The line limit: comments and blank lines do not count toward it
+        let most = SessionScan.IgnoreFile.maximumLines
+        try scratch.write("many/.gitignore", "# comment\n\n" + String(repeating: "a\n", count: most - 1) + "!b\n")
+        try scratch.write("more/.gitignore", String(repeating: "a\n", count: most) + "!b\n")
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "many")?.patterns.count == most - 1)
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "more") == nil)
+
+        // Not UTF-8
+        try Data([0x50, 0xFF, 0xFE, 0x0A]).write(to: URL(fileURLWithPath: scratch.path("real/.gitignore")))
+        #expect(SessionScan.IgnoreFile.read(project: scratch.project.path, folder: "real") == nil)
+
+        // A scan of all of it ends, and suggests nothing from the unread files
+        let scan = SessionScan.scan(scratch.project.path)
+        #expect(scan.candidates.isEmpty)
+    }
+
     @Test func nothingToSay() throws {
         let scratch = try Scratch()
         try scratch.write("README.md", "x")

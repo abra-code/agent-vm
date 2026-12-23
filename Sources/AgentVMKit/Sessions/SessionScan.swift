@@ -119,16 +119,62 @@ extension SessionScan {
         /// comments and blank lines, and its negations apart.
         static func read(project: String, folder: String) -> IgnoreFile? {
             let path = (folder.isEmpty ? project : project + "/" + folder) + "/.gitignore"
-            var info = stat()
-            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size < 1 << 20,
-                  let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+            guard let text = text(path, below: maximumBytes) else {
                 return nil
             }
             let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+            // Each folder looked at is matched against every line, so a file of half a million
+            // one-letter lines made a scan of twenty folders take seconds, and of a large
+            // project hours. Past the limit the file is left out, as one too large is.
+            guard lines.count <= maximumLines else {
+                return nil
+            }
             let patterns = lines.filter { !$0.hasPrefix("!") }
             let negations = lines.filter { $0.hasPrefix("!") }.map { String($0.dropFirst()) }
             return lines.isEmpty ? nil : IgnoreFile(folder: folder, patterns: patterns, negations: negations)
+        }
+
+        /// A .gitignore of this size or more is not read.
+        static let maximumBytes = 1 << 20
+        /// A .gitignore with more patterns and negations than this is not used.
+        static let maximumLines = 4096
+
+        /// The text of the regular file at `path`, when it is UTF-8 of fewer than `limit` bytes.
+        /// The project's files are the agent's to change while this runs, so nothing is checked
+        /// by name first: the file is opened without following a symbolic link anywhere in the
+        /// path and without waiting (a FIFO put in its place), is checked once open, and no more
+        /// than `limit` bytes are read from it, whatever size it reported.
+        static func text(_ path: String, below limit: Int) -> String? {
+            let descriptor = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard descriptor >= 0 else {
+                return nil
+            }
+            defer { close(descriptor) }
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size < Int64(limit) else {
+                return nil
+            }
+            var bytes = [UInt8](repeating: 0, count: limit)
+            var count = 0
+            while count < limit {
+                let got = bytes.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress! + count, limit - count) }
+                if got < 0 && errno == EINTR {
+                    continue
+                }
+                guard got >= 0 else {
+                    return nil
+                }
+                if got == 0 {
+                    break
+                }
+                count += got
+            }
+            // Full to the limit: the file grew after its size was read.
+            guard count < limit else {
+                return nil
+            }
+            return String(bytes: bytes[0..<count], encoding: .utf8)
         }
 
         /// Whether it ignores the folder at `path` (relative to the project, below `folder`),
