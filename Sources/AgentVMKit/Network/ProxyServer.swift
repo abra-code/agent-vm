@@ -159,7 +159,135 @@ public final class ProxyServer: @unchecked Sendable {
         /// Content-Length, 0 without one. nil for a tunnel, and for a body in chunks, whose
         /// end only its own framing tells.
         var bodyLength: Int? = nil
+        /// True for a plain request whose body comes in chunks (`ChunkedBody` finds its end).
+        var chunked = false
     }
+
+    /// Where a body sent in chunks ends (RFC 9112 7.1). The chunks are passed on as they are;
+    /// this only follows their framing, so that what comes after the last chunk (a second
+    /// request, for the same server) is not passed on.
+    ///
+    /// Strict where a server might read the bytes another way: a chunk's size is 1 to 8 hex
+    /// digits, below 2 GiB, and nothing else on its line (no extension, no space), every line
+    /// ends in CR LF, and the last chunk is followed by the empty line at once. No trailer
+    /// lines: a server that reads none would take a line there for the next request, and one
+    /// that adds them to the header lines would let a `Host` there replace the proxy's. At the
+    /// first byte that breaks this the body is over, without that byte, and `malformed` is set.
+    struct ChunkedBody {
+        private enum State {
+            /// In a chunk's size line: digits so far, and their value.
+            case size(digits: Int, value: Int)
+            /// After the CR of a size line.
+            case sizeEnd(Int)
+            /// In a chunk's data: bytes still to come.
+            case data(Int)
+            /// After a chunk's data: its CR, then its LF.
+            case dataReturn, dataEnd
+            /// After the last chunk's line: the CR, then the LF, of the empty line that ends the body.
+            case lastReturn, lastEnd
+            case done
+        }
+
+        /// A chunk's size has at most this many hex digits, and this value: what a server that
+        /// counts in 32 bits, signed, still reads as written.
+        static let maximumSizeDigits = 8
+        static let maximumChunkSize = 0x7fff_ffff
+
+        private var state = State.size(digits: 0, value: 0)
+        /// True once a byte broke the framing; the body ended before it.
+        private(set) var malformed = false
+
+        /// True when the last chunk and the line after it have been seen, or the framing broke.
+        var isOver: Bool {
+            if case .done = state {
+                return true
+            }
+            return false
+        }
+
+        /// How many of the first bytes of `bytes`, the next piece of the stream, belong to the body.
+        mutating func take(_ bytes: UnsafeRawBufferPointer) -> Int {
+            var index = 0
+            while index < bytes.count {
+                let byte = bytes[index]
+                switch state {
+                case .done:
+                    return index
+                case .size(let digits, let value):
+                    if let digit = Self.hexValue(byte), digits < Self.maximumSizeDigits {
+                        state = .size(digits: digits + 1, value: value << 4 | Int(digit))
+                    } else if byte == 13, digits > 0, value <= Self.maximumChunkSize {
+                        state = .sizeEnd(value)
+                    } else {
+                        return broken(at: index)
+                    }
+                case .sizeEnd(let value):
+                    guard byte == 10 else {
+                        return broken(at: index)
+                    }
+                    state = value == 0 ? .lastReturn : .data(value)
+                case .data(let left):
+                    // The whole run at once: data is most of a body.
+                    let run = min(left, bytes.count - index)
+                    state = left == run ? .dataReturn : .data(left - run)
+                    index += run
+                    continue
+                case .dataReturn:
+                    guard byte == 13 else {
+                        return broken(at: index)
+                    }
+                    state = .dataEnd
+                case .dataEnd:
+                    guard byte == 10 else {
+                        return broken(at: index)
+                    }
+                    state = .size(digits: 0, value: 0)
+                case .lastReturn:
+                    guard byte == 13 else {
+                        return broken(at: index)
+                    }
+                    state = .lastEnd
+                case .lastEnd:
+                    guard byte == 10 else {
+                        return broken(at: index)
+                    }
+                    state = .done
+                    return index + 1
+                }
+                index += 1
+            }
+            return index
+        }
+
+        private mutating func broken(at index: Int) -> Int {
+            malformed = true
+            state = .done
+            return index
+        }
+
+        private static func hexValue(_ byte: UInt8) -> UInt8? {
+            switch byte {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"):
+                return byte - UInt8(ascii: "0")
+            case UInt8(ascii: "a")...UInt8(ascii: "f"):
+                return byte - UInt8(ascii: "a") + 10
+            case UInt8(ascii: "A")...UInt8(ascii: "F"):
+                return byte - UInt8(ascii: "A") + 10
+            default:
+                return nil
+            }
+        }
+    }
+
+    /// One connection's `ChunkedBody`, followed first here and then on the one thread that
+    /// copies the box's bytes to the server.
+    private final class ChunkedBodyEnd: @unchecked Sendable {
+        var body = ChunkedBody()
+        /// True once the connection was cut for a malformed body.
+        var cut = false
+    }
+
+    static let malformedChunksReason = "the request's body is not in well-formed chunks"
 
     /// Serves one client connection to the end. Does not close `client`.
     public func handle(client: Int32) {
@@ -196,6 +324,19 @@ public final class ProxyServer: @unchecked Sendable {
             return
         }
         entry.rule = rule
+
+        // A body in chunks ends where its chunks say, not where the connection does: what
+        // came with the head is followed here, the rest as it is copied.
+        let chunks = request.chunked ? ChunkedBodyEnd() : nil
+        if let chunks {
+            let own = leftover.withUnsafeBytes { chunks.body.take($0) }
+            leftover = Array(leftover[..<own])
+            guard !chunks.body.malformed else {
+                entry.reason = Self.malformedChunksReason
+                Self.respond(client, status: "400 Bad Request", message: Self.malformedChunksReason)
+                return
+            }
+        }
 
         let upstream: Int32
         do {
@@ -249,8 +390,24 @@ public final class ProxyServer: @unchecked Sendable {
             progress.cut(reason: Self.ruleRemovedReason)
         }
         lock.unlock()
+        var forwardFilter: (@Sendable (UnsafeRawBufferPointer) -> Int)?
+        if let chunks {
+            forwardFilter = { bytes in
+                let own = chunks.body.take(bytes)
+                guard !chunks.body.malformed else {
+                    // The connection is cut, once, and nothing of the piece that broke the
+                    // framing is passed on: the request is over either way.
+                    if !chunks.cut {
+                        chunks.cut = true
+                        progress.cut(reason: Self.malformedChunksReason)
+                    }
+                    return 0
+                }
+                return own
+            }
+        }
         let (up, down) = Splice.run(client, upstream, progress: progress, silenceLimit: silenceLimit,
-                                    forwardLimit: request.bodyLength.map { $0 - leftover.count })
+                                    forwardLimit: request.bodyLength.map { $0 - leftover.count }, forwardFilter: forwardFilter)
         // Out of the table before either descriptor is closed: `update` shuts them down.
         lock.lock()
         open[id] = nil
@@ -362,13 +519,15 @@ public final class ProxyServer: @unchecked Sendable {
         // Where the request ends: its Content-Length, or its chunks. Both, or two lengths, is
         // how one request is made to look like two to the server.
         var lengths: [String] = []
-        var chunked = false
+        var codings: [String] = []
         for line in lines.dropFirst() {
             let name = line.split(separator: ":", maxSplits: 1).first.map { $0.lowercased() } ?? ""
             if name == "content-length" {
                 lengths.append(line.split(separator: ":", maxSplits: 1).dropFirst().first.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t")) } ?? "")
             } else if name == "transfer-encoding" {
-                chunked = true
+                codings.append(line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).dropFirst().first.map {
+                    $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+                } ?? "")
             }
             if name == "host" || name == "proxy-connection" || name == "proxy-authorization" || name == "connection" || name == "keep-alive" {
                 continue
@@ -377,9 +536,19 @@ public final class ProxyServer: @unchecked Sendable {
         }
         upstream.append("Connection: close")
         var bodyLength: Int? = 0
+        let chunked = !codings.isEmpty
         if chunked {
             guard lengths.isEmpty else {
                 throw ProxyRefusal("a request with both Content-Length and Transfer-Encoding is not proxied")
+            }
+            // One line that says chunked and no more: with a list of codings, or two lines, a
+            // server that reads the value another way puts the body's end elsewhere. ASCII as
+            // written, before lowercasing: the Kelvin sign's lowercase is an ASCII k.
+            guard codings.count == 1, codings[0].utf8.allSatisfy(isTokenByte), codings[0].lowercased() == "chunked" else {
+                throw ProxyRefusal("a Transfer-Encoding other than chunked alone is not proxied")
+            }
+            guard parts[2] == "HTTP/1.1" else {
+                throw ProxyRefusal("an HTTP/1.0 request with a Transfer-Encoding is not proxied")
             }
             bodyLength = nil
         } else if let first = lengths.first {
@@ -390,7 +559,7 @@ public final class ProxyServer: @unchecked Sendable {
             bodyLength = length
         }
         return Request(method: method, host: host, port: port, tunnel: false, upstreamHead: upstream.joined(separator: "\r\n") + "\r\n\r\n",
-                       bodyLength: bodyLength)
+                       bodyLength: bodyLength, chunked: chunked)
     }
 
     /// An HTTP token character (RFC 9110 5.6.2).

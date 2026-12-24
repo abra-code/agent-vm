@@ -286,7 +286,10 @@ enum TestPacks {
         #expect(try length("content-length:\t0\r\n") == 0)
         #expect(try length("Content-Length: 5\r\nContent-Length: 5\r\n") == 5)
         #expect(try length("Transfer-Encoding: chunked\r\n") == nil)
-        #expect(try length("transfer-encoding: gzip, chunked\r\n") == nil)
+        #expect(try length("transfer-encoding:\tChunked \r\n") == nil)
+        #expect(try parse("POST http://example.com/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").chunked)
+        #expect(try parse("POST http://example.com/ HTTP/1.1\r\ntransfer-encoding:CHUNKED\r\n\r\n").chunked)
+        #expect(try !parse("POST http://example.com/ HTTP/1.1\r\nContent-Length: 5\r\n\r\n").chunked)
         #expect(try length("Content-Length: 007\r\n") == 7)
         #expect(try length("Content-Length: 5 \t\r\nExpect: 100-continue\r\n") == 5)
         #expect(try parse("CONNECT example.com:443 HTTP/1.1\r\n\r\n").bodyLength == nil)
@@ -296,6 +299,102 @@ enum TestPacks {
                       "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n"] {
             #expect(throws: ProxyRefusal.self, "\(lines)") { _ = try length(lines) }
         }
+        // One line that says chunked and no more. With a list of codings or two lines, a
+        // server that reads the value another way puts the body's end elsewhere.
+        for lines in ["Transfer-Encoding: gzip\r\n", "Transfer-Encoding: identity\r\n", "Transfer-Encoding: chunked, gzip\r\n",
+                      "Transfer-Encoding: gzip, chunked\r\n", "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+                      "Transfer-Encoding: chunked, chunked\r\n", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+                      "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n", "Transfer-Encoding: \r\n", "Transfer-Encoding: chunked,\r\n",
+                      "Transfer-Encoding: ,chunked\r\n", "Transfer-Encoding: chunked;q=1\r\n", "Transfer-Encoding: xchunked\r\n",
+                      "Transfer-Encoding: \"chunked\"\r\n",
+                      // The Kelvin sign, whose lowercase is an ASCII k: no server reads this as chunked.
+                      "Transfer-Encoding: chun\u{212A}ed\r\n"] {
+            #expect(throws: ProxyRefusal.self, "\(lines)") { _ = try length(lines) }
+        }
+        // HTTP/1.0 has no chunks.
+        #expect(throws: ProxyRefusal.self) { _ = try parse("POST http://example.com/ HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n") }
+    }
+
+    /// How much of `stream`, given in pieces of `size` bytes, a body in chunks takes, and
+    /// whether its framing broke.
+    func chunkedBody(_ stream: String, pieces size: Int) -> (taken: Int, malformed: Bool, over: Bool) {
+        var body = ProxyServer.ChunkedBody()
+        let bytes = Array(stream.utf8)
+        var taken = 0
+        var start = 0
+        while start < bytes.count {
+            let piece = Array(bytes[start..<min(start + size, bytes.count)])
+            let own = piece.withUnsafeBytes { body.take($0) }
+            taken += own
+            if own < piece.count {
+                break
+            }
+            start += piece.count
+        }
+        return (taken, body.malformed, body.isOver)
+    }
+
+    /// A body in chunks ends after its last chunk and the line that follows, however the
+    /// bytes are cut into pieces on the way.
+    @Test func aBodyInChunksEndsAfterItsLastChunk() {
+        let second = "GET /two HTTP/1.1\r\nHost: another-site.example\r\n\r\n"
+        let bodies = ["0\r\n\r\n", "3\r\nabc\r\n0\r\n\r\n", "a\r\n0123456789\r\n1\r\nx\r\n0\r\n\r\n", "A\r\n0123456789\r\n00\r\n\r\n",
+                      // Data that reads as the end of a body, or as a size line, is data.
+                      "7\r\n0\r\n\r\n\r\n\r\n0\r\n\r\n", "5\r\n\r\n0\r\n\r\n0\r\n\r\n",
+                      "00000010\r\n0123456789abcdef\r\n0\r\n\r\n"]
+        for body in bodies {
+            for size in [1, 2, 3, 5, 7, 64, 4096] {
+                let result = chunkedBody(body + second, pieces: size)
+                #expect(result.taken == body.utf8.count, "\(body.debugDescription) in pieces of \(size)")
+                #expect(!result.malformed && result.over)
+                // Not over before its last byte (by bytes: CR LF is one Character).
+                let short = chunkedBody(String(decoding: body.utf8.dropLast(), as: UTF8.self), pieces: size)
+                #expect(short.taken == body.utf8.count - 1 && !short.over && !short.malformed)
+            }
+        }
+    }
+
+    /// Framing a server might read another way ends the body at the byte that breaks it.
+    @Test func aMalformedChunkEndsTheBody() {
+        // Each: the stream, and how many of its bytes are still the body.
+        let cases: [(String, Int)] = [
+            ("3;name=value\r\nabc\r\n0\r\n\r\n", 1),      // an extension
+            ("3 \r\nabc\r\n0\r\n\r\n", 1),               // a space after the size
+            (" 3\r\nabc\r\n0\r\n\r\n", 0),               // and before it
+            ("3\nabc\n0\n\n", 1),                          // a line feed alone
+            ("\r\n0\r\n\r\n", 0),                         // no size at all
+            ("g\r\nabc\r\n", 0),                           // not a hex digit
+            ("0x3\r\nabc\r\n", 1),
+            ("-1\r\n", 0),
+            ("+3\r\nabc\r\n", 0),
+            ("000000003\r\nabc\r\n0\r\n\r\n", 8),         // 9 digits
+            ("80000000\r\nabc", 8),                      // 2 GiB: a negative number in 32 bits
+            ("ffffffff\r\nabc", 8),
+            ("3\r\nabcd\r\n0\r\n\r\n", 6),                // more data than the size says
+            ("3\r\nabc\n0\r\n\r\n", 6),                   // data not followed by CR LF
+            ("3\r\nabc\r0\r\n\r\n", 7),
+            ("0\r\n\rX", 4),                               // the last CR not followed by LF
+            ("0\r\n\n", 3),
+            // Nothing between the last chunk and the empty line: a server that reads no trailer
+            // lines would take one for a request, and one that adds them to the header lines
+            // would let a Host there replace the proxy's.
+            ("0\r\nX-Sum: 1\r\n\r\n", 3),
+            ("0\r\nHost: another-site.example\r\n\r\n", 3),
+            ("0\r\nGET /two HTTP/1.1\r\nHost: another-site.example\r\n\r\n", 3),
+        ]
+        for (stream, expected) in cases {
+            for size in [1, 3, 4096] {
+                let result = chunkedBody(stream, pieces: size)
+                #expect(result.taken == expected, "\(stream.debugDescription) in pieces of \(size)")
+                #expect(result.malformed && result.over, "\(stream.debugDescription)")
+            }
+        }
+        // A chunk of the largest size is followed, not added up wrong.
+        var body = ProxyServer.ChunkedBody()
+        let head = Array("7fffffff\r\n".utf8)
+        #expect(head.withUnsafeBytes { body.take($0) } == head.count)
+        let data = [UInt8](repeating: 0x30, count: 100_000)
+        #expect(data.withUnsafeBytes { body.take($0) } == data.count && !body.isOver && !body.malformed)
     }
 
     @Test func plainHTTPIsRewrittenToOriginForm() throws {
@@ -946,7 +1045,10 @@ final class HoldingServer: @unchecked Sendable {
         let proxy = ProxyServer(policy: try CompiledPolicy(allowed, packs: TestPacks.builtIn), log: nil, allowPrivate: true)
         let second = "GET /two HTTP/1.1\r\nHost: another-site.example\r\n\r\n"
         for (request, body) in [("GET http://127.0.0.1:\(server.port)/one HTTP/1.1\r\n\r\n", ""),
-                                ("POST http://127.0.0.1:\(server.port)/one HTTP/1.1\r\nContent-Length: 3\r\n\r\n", "abc")] {
+                                ("POST http://127.0.0.1:\(server.port)/one HTTP/1.1\r\nContent-Length: 3\r\n\r\n", "abc"),
+                                ("POST http://127.0.0.1:\(server.port)/one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "3\r\nabc\r\n0\r\n\r\n"),
+                                ("POST http://127.0.0.1:\(server.port)/one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                                 "2\r\nab\r\n1\r\nc\r\n0\r\n\r\n")] {
             let before = server.received
             let head = try ProxyServer.parse(Array(request.utf8)).upstreamHead
             var pair: [Int32] = [-1, -1]
@@ -1001,6 +1103,72 @@ final class HoldingServer: @unchecked Sendable {
         #expect(done.wait(timeout: .now() + 10) == .success)
         // The log counts what was passed on, not what was dropped.
         #expect(log.entries().first?.bytesUp == head.utf8.count + 10)
+    }
+
+    /// A body in chunks that arrives in pieces is passed on to its last chunk, and no more.
+    /// One whose chunks are malformed is cut there: the server gets what came before, and the
+    /// log says why.
+    @Test func aBodyInChunksIsPassedOnToItsEndAndAMalformedOneIsCut() throws {
+        let server = try HoldingServer()
+        defer { server.closeConnections() }
+        let allowed = BoxNetwork(mode: .allowlist, allow: ["127.0.0.1:\(server.port)"])
+        let scratch = try Scratch()
+        let log = NetworkLog(url: scratch.root.appendingPathComponent("network.jsonl"))
+        let proxy = ProxyServer(policy: try CompiledPolicy(allowed, packs: TestPacks.builtIn), log: log, allowPrivate: true)
+        let request = "POST http://127.0.0.1:\(server.port)/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        let head = try ProxyServer.parse(Array(request.utf8)).upstreamHead
+        let second = "GET /two HTTP/1.1\r\nHost: another-site.example\r\n\r\n"
+
+        func connection() -> (client: Int32, done: DispatchSemaphore) {
+            var pair: [Int32] = [-1, -1]
+            #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+            let (client, served) = (pair[0], pair[1])
+            let done = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                proxy.handle(client: served)
+                close(served)
+                done.signal()
+            }
+            return (client, done)
+        }
+
+        // Well-formed, in three writes; the last one carries a second request.
+        var before = server.received
+        let whole = connection()
+        _ = (request + "4\r\nab").withCString { write(whole.client, $0, strlen($0)) }
+        #expect(eventually { server.received - before == head.utf8.count + 5 })
+        _ = "cd\r\n3\r".withCString { write(whole.client, $0, strlen($0)) }
+        #expect(eventually { server.received - before == head.utf8.count + 11 })
+        _ = ("\nefg\r\n0\r\n\r\n" + second).withCString { write(whole.client, $0, strlen($0)) }
+        #expect(eventually { server.received - before == head.utf8.count + 22 })
+        usleep(300_000)
+        #expect(server.received - before == head.utf8.count + 22)
+        close(whole.client)
+        server.closeConnections()
+        #expect(whole.done.wait(timeout: .now() + 10) == .success)
+        #expect(log.entries().last?.bytesUp == head.utf8.count + 22)
+        #expect(log.entries().last?.reason == nil)
+
+        // Malformed in a later write: cut, by the proxy, without the client closing.
+        before = server.received
+        let broken = connection()
+        _ = (request + "3\r\nabc\r\n").withCString { write(broken.client, $0, strlen($0)) }
+        #expect(eventually { server.received - before == head.utf8.count + 8 })
+        _ = ("3;x\r\nabc\r\n0\r\n\r\n" + second).withCString { write(broken.client, $0, strlen($0)) }
+        #expect(broken.done.wait(timeout: .now() + 10) == .success)
+        // Nothing of the write that broke the framing was passed on.
+        #expect(server.received - before == head.utf8.count + 8)
+        #expect(log.entries().last?.reason == ProxyServer.malformedChunksReason)
+        close(broken.client)
+
+        // Malformed in what came with the head: refused before anything is connected.
+        before = server.received
+        let answer = try exchange(proxy, request + "x\r\nabc\r\n0\r\n\r\n")
+        #expect(answer.hasPrefix("HTTP/1.1 400 "))
+        #expect(answer.contains(ProxyServer.malformedChunksReason))
+        #expect(server.received == before)
+        #expect(log.entries().last?.decision == .denied)
+        #expect(log.entries().last?.reason == ProxyServer.malformedChunksReason)
     }
 
     /// The box closed its side and the server never answers that: the connection is given up

@@ -99,14 +99,17 @@ public enum Splice {
     /// neither descriptor. Writes never raise SIGPIPE (SO_NOSIGPIPE is set on both).
     ///
     /// With `forwardLimit`, at most that many bytes from `a` reach `b`; what `a` sends beyond
-    /// is read and dropped, so the splice still ends when `a` does.
+    /// is read and dropped, so the splice still ends when `a` does. `forwardFilter` does the
+    /// same for a stream whose end only its content tells: it is given each piece read from
+    /// `a`, in order and on one thread, and answers how many of its first bytes reach `b`.
     ///
     /// `progress` gets the counts as they grow and can end the splice. With `silenceLimit`,
     /// once `a` has finished sending, `b` may stay silent that long at most; then both are shut
     /// down. Without it a peer of `b` that never answers a half-close keeps the splice, its
     /// threads and its descriptors for good.
     @discardableResult
-    public static func run(_ a: Int32, _ b: Int32, progress: Progress? = nil, silenceLimit: Duration? = nil, forwardLimit: Int? = nil) -> (aToB: Int, bToA: Int) {
+    public static func run(_ a: Int32, _ b: Int32, progress: Progress? = nil, silenceLimit: Duration? = nil, forwardLimit: Int? = nil,
+                           forwardFilter: (@Sendable (UnsafeRawBufferPointer) -> Int)? = nil) -> (aToB: Int, bToA: Int) {
         Platform.noSIGPIPE(socket: a)
         Platform.noSIGPIPE(socket: b)
         // A socket that is disconnected already (reset before this began) cannot be kept from
@@ -124,12 +127,13 @@ public enum Splice {
         let done = DispatchGroup()
         for (index, (from, to)) in [(a, b), (b, a)].enumerated() {
             done.enter()
+            let filter = index == 0 ? forwardFilter : nil
             Thread.detachNewThread {
                 var giveUp: (() -> Bool)?
                 if index == 1, let silenceLimit {
                     giveUp = { forwardEnded.since.map { ContinuousClock.now - $0 > silenceLimit } ?? false }
                 }
-                let silent = copy(from, to, giveUp: giveUp, limit: index == 0 ? forwardLimit : nil) { count in
+                let silent = copy(from, to, giveUp: giveUp, limit: index == 0 ? forwardLimit : nil, filter: filter) { count in
                     progress.add(index, count)
                     if index == 1 {
                         // Data from `b`: its silence starts over.
@@ -152,10 +156,12 @@ public enum Splice {
     }
 
     /// Copies until end of file or an error, reporting each chunk written to `copied`; with
-    /// `limit`, only that many bytes are written. Returns
+    /// `limit`, only that many bytes are written, and with `filter`, of each piece read only
+    /// as many of its first bytes as it answers. Returns
     /// true when it stopped because `giveUp` said so (asked about once a second while nothing
     /// arrives).
-    static func copy(_ from: Int32, _ to: Int32, giveUp: (() -> Bool)? = nil, limit: Int? = nil, copied: (Int) -> Void) -> Bool {
+    static func copy(_ from: Int32, _ to: Int32, giveUp: (() -> Bool)? = nil, limit: Int? = nil, filter: (@Sendable (UnsafeRawBufferPointer) -> Int)? = nil,
+                     copied: (Int) -> Void) -> Bool {
         var buffer = [UInt8](repeating: 0, count: 65536)
         var remaining = limit
         // Noted here, not read from errno: the socket's own ETIMEDOUT (a server that stopped
@@ -174,8 +180,12 @@ public enum Splice {
                 return gaveUp
             }
             // Past the limit, what was read is dropped.
-            let passed = min(count, remaining ?? count)
+            var passed = min(count, remaining ?? count)
             remaining = remaining.map { $0 - passed }
+            if let filter {
+                let allowed = buffer.withUnsafeBytes { filter(UnsafeRawBufferPointer(rebasing: $0[0..<passed])) }
+                passed = min(max(allowed, 0), passed)
+            }
             var offset = 0
             while offset < passed {
                 let written = buffer.withUnsafeBytes { write(to, $0.baseAddress! + offset, passed - offset) }
