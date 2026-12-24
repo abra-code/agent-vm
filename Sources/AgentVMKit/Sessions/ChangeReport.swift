@@ -220,16 +220,48 @@ final class EntriesBelow {
     }
 }
 
+/// How much reading one report may spend on telling whether files of the same size hold the
+/// same bytes. A file that would take more is listed as modified without the answer, and
+/// the report says so in a warning: an undo then puts back a file it may not have needed
+/// to, which costs a clone. Without a limit one very large file an agent touched (a disk
+/// image, say) holds every caller for as long as reading it twice takes.
+struct CompareBudget: Sendable {
+    /// The most bytes read from each file of one pair. Parts that are holes in both files
+    /// are not read and do not count.
+    var bytesPerFile: Int64 = 4 << 30
+    /// The most seconds one report spends reading file contents in all.
+    var seconds: Double = 30
+    /// Files no larger than this are compared whole whatever the limits, as every report
+    /// did before there were any: they are not what holds a report up, and listing them as
+    /// modified for lack of time would hang risk flags on files nobody changed.
+    var smallFile: Int64 = ChangeScanner.largeFile
+    /// Entries at or under these paths (relative to the project) are compared whatever it
+    /// takes: what an undo just put back has to be known to match.
+    var unlimitedUnder: [String] = []
+
+    static let unlimited = CompareBudget(bytesPerFile: .max, seconds: .infinity)
+}
+
 enum ChangeScanner {
     /// The most changes in left-out paths a report lists.
     static let leftOutListed = 200
+    /// The most paths the warning about files that were not compared names.
+    static let notComparedNamed = 5
+    /// From this size on a file counts as large: only then is it worth asking the file
+    /// system where the file's holes are, and only then do the limits of a report apply.
+    static let largeFile: Int64 = 16 << 20
 
     /// Compares `snapshot` with `project` and produces the report for `session`.
     /// `leftOut` false skips the walk of the paths the snapshot left out (`leftOutChanges`),
     /// for a caller that only needs `changes` (undo).
-    static func report(session: Session, now: Date = Date(), leftOut: Bool = true) throws -> ChangeReport {
+    static func report(session: Session, now: Date = Date(), leftOut: Bool = true,
+                       budget: CompareBudget = CompareBudget()) throws -> ChangeReport {
         let record = session.record
         var warnings: [String] = []
+        // Files listed as modified because comparing them would pass the budget.
+        var notCompared: [String] = []
+        let clock = ContinuousClock()
+        var compareSpent = Duration.zero
         let gitOnly = record.scope == .gitFolders
         // What the snapshot left out is in neither walk: it was never in the snapshot, and what
         // the project holds there now is neither reported nor undone.
@@ -387,7 +419,23 @@ enum ChangeScanner {
                 var contentDiffers = new.size != old.size
                 if !contentDiffers {
                     if let project {
-                        contentDiffers = try !sameClone(snapshotFile, project, path) && !sameContents(snapshotFile, project, path)
+                        if !sameClone(snapshotFile, project, path) {
+                            let exempt = new.size <= budget.smallFile || budget.unlimitedUnder.contains { RelativePath.isWithin(path, $0) }
+                            let left = budget.seconds - Double(compareSpent.components.seconds)
+                                - Double(compareSpent.components.attoseconds) / 1e18
+                            let began = clock.now
+                            let result = try compareContents(snapshotFile, project, path,
+                                                             maxBytes: exempt ? .max : budget.bytesPerFile,
+                                                             deadline: exempt || left == .infinity ? nil : began.advanced(by: .seconds(max(left, 0))))
+                            // Not for an exempt file, which would leave the others no time.
+                            if !exempt {
+                                compareSpent += clock.now - began
+                            }
+                            if result == .notCompared {
+                                notCompared.append(path)
+                            }
+                            contentDiffers = result != .same
+                        }
                     } else {
                         contentDiffers = true
                     }
@@ -531,6 +579,12 @@ enum ChangeScanner {
             leftOutChanges = Array(leftOutChanges.prefix(Self.leftOutListed))
         }
 
+        if !notCompared.isEmpty {
+            let named = notCompared.prefix(Self.notComparedNamed).joined(separator: ", ")
+            let more = notCompared.count > Self.notComparedNamed ? " and \(notCompared.count - Self.notComparedNamed) more" : ""
+            warnings.append("\(notCompared.count) file\(notCompared.count == 1 ? "" : "s") changed during the session with the size unchanged, and "
+                + "\(notCompared.count == 1 ? "is" : "are") listed as modified without the contents being compared, which would take too long: \(named)\(more)")
+        }
         var report = ChangeReport(session: record.id, project: record.project, snapshotPath: session.snapshotPath, startedAt: record.startedAt, generatedAt: now,
                                   summary: summary, changes: changes, warnings: warnings)
         report.scope = record.scope
@@ -962,11 +1016,29 @@ enum ChangeScanner {
     /// Byte-for-byte comparison of the snapshot's regular file at the path `first` with the
     /// project's at `relative`, without following symlinks.
     static func sameContents(_ first: String, _ project: EntriesBelow, _ relative: String) throws -> Bool {
+        return try compareContents(first, project, relative) == .same
+    }
+
+    enum ContentComparison: Equatable {
+        case same
+        case different
+        /// The limit was reached before a difference was found: not known.
+        case notCompared
+    }
+
+    /// `sameContents` within limits: at most `maxBytes` read from each file, and nothing
+    /// read past `deadline`. In a file of `skipHolesFrom` bytes or more, parts that are holes
+    /// in both files hold zeros in both and are skipped without reading (lseek(2) SEEK_DATA),
+    /// so a sparse file costs what its data takes, not its size. A smaller file is read
+    /// whole, and so is any file for which what was skipped does not add up.
+    static func compareContents(_ first: String, _ project: EntriesBelow, _ relative: String,
+                                maxBytes: Int64 = .max, deadline: ContinuousClock.Instant? = nil,
+                                skipHolesFrom: Int64 = ChangeScanner.largeFile) throws -> ContentComparison {
         let a = open(first, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard a >= 0 else {
             // The snapshot keeps a file nobody can read as it was, unreadable.
             if errno == EACCES {
-                return false
+                return .different
             }
             throw AgentVMError.system(operation: "open \(first)", code: errno)
         }
@@ -975,13 +1047,27 @@ enum ChangeScanner {
         let b = project.open(relative, O_RDONLY | O_NONBLOCK)
         guard b >= 0 else {
             // An unreadable file cannot be shown to be unchanged.
-            return false
+            return .different
         }
         defer { close(b) }
         var info = stat()
         guard fstat(b, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-            return false
+            return .different
         }
+        var snapshotInfo = stat()
+        // The sizes as they are now: the project's file may have changed since the walk.
+        guard fstat(a, &snapshotInfo) == 0, snapshotInfo.st_size == info.st_size else {
+            return .different
+        }
+        let size = info.st_size
+        // The data of a compressed file is not where lseek looks, which calls the whole file a
+        // hole; one whose contents are elsewhere (in iCloud) is read throughout too.
+        let elsewhere = UInt32(UF_COMPRESSED) | UInt32(SF_DATALESS)
+        var mayHaveHoles = size >= skipHolesFrom && (info.st_flags | snapshotInfo.st_flags) & elsewhere == 0
+        // What the two files take on disk. Skipping holes must still have read at least that
+        // much (short of the last, partly used piece): less, and the file system's account
+        // of the holes is not one to rely on for this file.
+        let allocated = max(Int64(info.st_blocks), Int64(snapshotInfo.st_blocks)) * 512
 
         let chunk = 1 << 20
         let bufferA = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 16)
@@ -990,19 +1076,56 @@ enum ChangeScanner {
             bufferA.deallocate()
             bufferB.deallocate()
         }
+        var position: off_t = 0
+        var compared: Int64 = 0
         while true {
-            let countA = readFully(a, bufferA, chunk)
-            let countB = readFully(b, bufferB, chunk)
-            if countA < 0 || countB < 0 {
-                return false
+            if position >= size {
+                if mayHaveHoles && compared + Int64(chunk) < min(allocated, Int64(size)) {
+                    // Again from the start, reading everything.
+                    mayHaveHoles = false
+                    position = 0
+                    compared = 0
+                    continue
+                }
+                break
             }
-            if countA != countB || memcmp(bufferA, bufferB, countA) != 0 {
-                return false
+            if mayHaveHoles {
+                position = min(nextData(a, from: position, size: size), nextData(b, from: position, size: size))
+                if position >= size {
+                    continue
+                }
             }
-            if countA == 0 {
-                return true
+            if compared >= maxBytes {
+                return .notCompared
             }
+            if let deadline, ContinuousClock.now >= deadline {
+                return .notCompared
+            }
+            let want = Int(min(Int64(chunk), size - position))
+            // Fewer bytes than the size promised: a file that changed under the comparison.
+            guard readFully(a, bufferA, want, at: position) == want, readFully(b, bufferB, want, at: position) == want,
+                  memcmp(bufferA, bufferB, want) == 0 else {
+                return .different
+            }
+            position += off_t(want)
+            compared += Int64(want)
         }
+        // One that shrank meanwhile looks like a hole from its new end on, and what was
+        // added to one that grew was not read.
+        guard fstat(b, &info) == 0, info.st_size == size else {
+            return .different
+        }
+        return .same
+    }
+
+    /// Where the file's next data is, at or after `position`; `size` when the rest is a hole.
+    /// A file system that cannot say counts as data throughout.
+    private static func nextData(_ descriptor: Int32, from position: off_t, size: off_t) -> off_t {
+        let found = lseek(descriptor, position, SEEK_DATA)
+        if found >= 0 {
+            return min(max(found, position), size)
+        }
+        return errno == ENXIO ? size : position
     }
 
     /// True when both regular files are clones sharing the same data (the same APFS clone id):
@@ -1041,12 +1164,12 @@ enum ChangeScanner {
         }
     }
 
-    /// Reads up to `count` bytes, retrying short reads; returns the byte count, 0 at end of file,
-    /// or -1 on error.
-    private static func readFully(_ descriptor: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int) -> Int {
+    /// Reads up to `count` bytes at `position`, retrying short reads; returns the byte count
+    /// (less than `count` only at the end of the file), or -1 on error.
+    private static func readFully(_ descriptor: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int, at position: off_t) -> Int {
         var total = 0
         while total < count {
-            let got = read(descriptor, buffer + total, count - total)
+            let got = pread(descriptor, buffer + total, count - total, position + off_t(total))
             if got < 0 {
                 if errno == EINTR {
                     continue

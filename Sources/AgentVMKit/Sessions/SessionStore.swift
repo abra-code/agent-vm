@@ -24,6 +24,8 @@ public struct SessionStore: Sendable {
 
     /// Root of all agent-vm state.
     public let root: URL
+    /// What a change report may spend on comparing file contents (tests lower it).
+    var compareBudget = CompareBudget()
 
     public init(root: URL) {
         self.root = FileSystem.canonicalRoot(root)
@@ -213,7 +215,7 @@ public struct SessionStore: Sendable {
         // outside the lock (seconds for a large one, and starting a session on any project
         // waits on it), and the report is written only if the session is still as it was: an
         // undo or a discard meanwhile saved its own, of a project and a snapshot it had whole.
-        if (try? requireProject(of: ended)) != nil, let report = try? ChangeScanner.report(session: ended) {
+        if (try? requireProject(of: ended)) != nil, let report = try? ChangeScanner.report(session: ended, budget: compareBudget) {
             try? withLock {
                 if let now = try? session(id: id), now.record.state == .ended, savedReport(of: now) == nil {
                     writeReport(report, of: ended)
@@ -225,6 +227,53 @@ public struct SessionStore: Sendable {
         return ended
     }
 
+    /// A change report made before the store lock was taken, with what tells whether it can
+    /// still be acted on once the lock is held.
+    struct EarlyScan {
+        let record: SessionRecord
+        /// `replacedTrees` when the scan began.
+        let replaced: [String: String]
+        let report: ChangeReport
+        let finished: ContinuousClock.Instant
+
+        /// The longest wait for the lock after which the report still counts as current.
+        /// Longer, and another command held the lock meanwhile: it may have changed this
+        /// project (an undo of another session on it), whatever this session's record says.
+        static let longestWait = Duration.milliseconds(500)
+
+        /// `replacedNow`: `replacedTrees` under the lock. An undo that ran while the project
+        /// was scanned and was done before the scan was leaves no wait, only its mark there.
+        func isCurrent(for now: SessionRecord, replacedNow: [String: String]) -> Bool {
+            return now == record && replacedNow == replaced && ContinuousClock.now - finished <= Self.longestWait
+        }
+    }
+
+    /// The tree the last undo of each session replaced, by session id. Every undo that changed
+    /// a project saves a new name, so an equal answer later means that none ran in between.
+    func replacedTrees() -> [String: String] {
+        let sessions = (try? list()) ?? []
+        return Dictionary(sessions.compactMap { session in session.record.replacedTree.map { (session.id, $0) } }) { first, _ in first }
+    }
+
+    /// The change report of a session that can still be undone or discarded, read without the lock.
+    /// `always` false: only when none is saved yet (the report is wanted to be saved, not
+    /// to act on). Nil when there is nothing to scan or the scan fails: an undo then scans
+    /// under the lock and reports the error from there, and a discard saves no report.
+    func scanBeforeLock(id: String, always: Bool) -> EarlyScan? {
+        // An undone session can still be discarded, and is scanned only for a report to save.
+        guard let before = try? session(id: id),
+              before.record.state == .active || before.record.state == .ended || (!always && before.record.state == .undone) else {
+            return nil
+        }
+        let unsaved = savedReport(of: before) == nil
+        let replaced = replacedTrees()
+        guard always || unsaved, (try? requireProject(of: before)) != nil, FileSystem.exists(before.snapshotPath),
+              let report = try? ChangeScanner.report(session: before, leftOut: unsaved, budget: compareBudget) else {
+            return nil
+        }
+        return EarlyScan(record: before.record, replaced: replaced, report: report, finished: ContinuousClock.now)
+    }
+
     static let reportName = "report.json"
     /// A report larger than this is not saved: a session with it has none once discarded.
     static let savedReportLimit = 32 << 20
@@ -233,7 +282,7 @@ public struct SessionStore: Sendable {
     /// holds the lock. Nothing is saved, and an earlier one stays, when the report cannot be
     /// made (the project is gone) or written.
     func saveReport(of session: Session) {
-        guard (try? requireProject(of: session)) != nil, let report = try? ChangeScanner.report(session: session) else {
+        guard (try? requireProject(of: session)) != nil, let report = try? ChangeScanner.report(session: session, budget: compareBudget) else {
             return
         }
         writeReport(report, of: session)
@@ -273,7 +322,7 @@ public struct SessionStore: Sendable {
             throw AgentVMError.wrongSessionState(id: id, state: current.record.state.rawValue, operation: "report on")
         }
         try requireProject(of: current)
-        return try ChangeScanner.report(session: current)
+        return try ChangeScanner.report(session: current, budget: compareBudget)
     }
 
     public enum UndoMode: String, Sendable {
@@ -317,8 +366,14 @@ public struct SessionStore: Sendable {
     /// the changes under it, which have entries of their own (a list where each is chosen).
     @discardableResult
     public func undo(id: String, mode: UndoMode = .changedFiles, paths: [String]? = nil, exactPaths: Bool = false) throws -> UndoOutcome {
+        // What changed is read before the lock is taken, as `end` does: the scan reads the
+        // whole project, and every session command on any project waits on the lock. It is
+        // used under the lock only when the session is still as it was scanned, no undo of any
+        // session ran meanwhile and the lock came at once; otherwise the scan is made again there, as it always was.
+        let scanned = scanBeforeLock(id: id, always: mode == .changedFiles)
         return try withLock {
             let current = try session(id: id)
+            let early = scanned.flatMap { $0.isCurrent(for: current.record, replacedNow: replacedTrees()) ? $0.report : nil }
             let state = current.record.state
             guard state == .active || state == .ended else {
                 throw AgentVMError.wrongSessionState(id: id, state: state.rawValue, operation: "undo")
@@ -344,7 +399,7 @@ public struct SessionStore: Sendable {
                 throw AgentVMError.invalidUndoPath("", reason: "no paths given; undo without paths restores everything")
             }
             // Saved below when no report was saved yet: then with what changed in left-out paths.
-            let report = mode == .changedFiles ? try ChangeScanner.report(session: current, leftOut: savedReport(of: current) == nil) : nil
+            let report = mode == .changedFiles ? try early ?? ChangeScanner.report(session: current, leftOut: savedReport(of: current) == nil, budget: compareBudget) : nil
             // Paths are checked before anything moves.
             let selected = try paths.map { given in
                 let relative = try given.map { try relativeUndoPath($0, project: current.record.project) }
@@ -358,7 +413,7 @@ public struct SessionStore: Sendable {
             // A session undone while active (as avm undoes one) never ended, so no report was
             // saved: this is the last look at what the run changed, before it is put back.
             if savedReport(of: current) == nil {
-                if let report {
+                if let report = report ?? early {
                     writeReport(report, of: current)
                 } else {
                     saveReport(of: current)
@@ -392,7 +447,16 @@ public struct SessionStore: Sendable {
                 // record (and the replaced folder's name) is saved.
                 var nothingLeft = false
                 do {
-                    let left = try ChangeScanner.report(session: current, leftOut: false).changes.filter { !$0.coveredByAncestor }
+                    // What was just put back is compared whatever it takes: "undone" is said
+                    // of it only when it is known to match. Not what is in a folder of which only
+                    // the permissions were put back.
+                    var budget = compareBudget
+                    let folderMetadata = Set(restorable.filter { $0.kind == .metadata && $0.type == .directory }.map(\.path))
+                    budget.unlimitedUnder = restore.restored.filter { !folderMetadata.contains($0) }
+                    // The files the first scan found equal are read again. When that took all of
+                    // its time, a slightly slower second reading must not call one changed.
+                    budget.seconds *= 2
+                    let left = try ChangeScanner.report(session: current, leftOut: false, budget: budget).changes.filter { !$0.coveredByAncestor }
                     nothingLeft = left.isEmpty
                     // For a selection, what is left of it.
                     restore.remaining = selected.map { selection in left.filter { selection.includes($0.path) }.count } ?? left.count
@@ -567,16 +631,20 @@ public struct SessionStore: Sendable {
     /// history of what ran remains visible.
     @discardableResult
     public func discard(id: String) throws -> Session {
+        // A session discarded while active has no report yet: this is the last look, taken
+        // before the lock (see `undo`). One that ended or was undone keeps the report saved
+        // then, which is of the run; the project may have gone on changing since, or been
+        // undone back to the snapshot.
+        let scanned = scanBeforeLock(id: id, always: false)
         return try withLock {
             let current = try session(id: id)
             guard current.record.state != .discarded else {
                 throw AgentVMError.wrongSessionState(id: id, state: current.record.state.rawValue, operation: "discard")
             }
-            // A session discarded while active has no report yet: this is the last look. One
-            // that ended or was undone keeps the report saved then, which is of the run; the
-            // project may have gone on changing since, or been undone back to the snapshot.
-            if savedReport(of: current) == nil {
-                saveReport(of: current)
+            // Still none saved (an `end` meanwhile saves its own): the look taken before the
+            // lock is of this session and this snapshot.
+            if savedReport(of: current) == nil, let scanned {
+                writeReport(scanned.report, of: current)
             }
             try FileSystem.removeTree(current.snapshotPath)
             // Every replaced tree, including those of undo attempts that did not complete: only
