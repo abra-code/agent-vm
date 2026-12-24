@@ -1418,6 +1418,66 @@ final class ShortFolder {
         #expect(FileSystem.physicalPath(scratch.project.path + "/missing") == nil)
     }
 
+    /// A folder that cannot even be entered has no place the rules could go by: it is refused,
+    /// in either mode, and shared once it can be entered.
+    @Test func aFolderWithoutAPlaceIsNotShared() throws {
+        let scratch = try Scratch()
+        let store = scratch.root.appendingPathComponent("store")
+        for mode in [mode_t(0o000), mode_t(0o200)] {
+            let folder = scratch.project.path + "/shut-\(String(mode, radix: 8))"
+            try FileSystem.makeDirectory(folder, mode: mode)
+            defer { chmod(folder, 0o700) }
+            // Root opens anything, and then there is nothing to refuse.
+            #expect(geteuid() == 0 || FileSystem.physicalPath(folder) == nil)
+            guard FileSystem.physicalPath(folder) == nil else {
+                continue
+            }
+            for readOnly in [false, true] {
+                do {
+                    _ = try ProjectShare.validated(folder, storeRoot: store, readOnly: readOnly)
+                    Issue.record("mode \(String(mode, radix: 8)) was shared (read only: \(readOnly))")
+                } catch let AgentVMError.unsuitableProject(path, reason) {
+                    #expect(path == folder)
+                    #expect(reason.contains("the sharing rules cannot be checked") && reason.contains("chmod u+x"), "\(reason)")
+                }
+            }
+            // Unsharing one that was shared before still finds it, by any name (/tmp here).
+            let viaTmp = "/tmp/" + scratch.root.lastPathComponent + "/project/" + (folder as NSString).lastPathComponent
+            #expect(try ProjectShare.validated(viaTmp, storeRoot: store, readOnly: true, checkLinks: false) == folder)
+            #expect(chmod(folder, 0o311) == 0)
+            #expect(try ProjectShare.validated(folder, storeRoot: store) == folder)
+        }
+    }
+
+    /// A box that keeps shutting and opening the folder its link is in gets nothing: without a
+    /// place, the folder still counts as one a box could have been given.
+    @Test func aLinkInAFolderShutWhileCheckedIsRefused() throws {
+        let scratch = try Scratch()
+        let store = scratch.root.appendingPathComponent("store")
+        let other = scratch.root.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let project = scratch.project.path
+        try FileManager.default.createSymbolicLink(atPath: project + "/link", withDestinationPath: other.path)
+        let stop = Atomic<Bool>(false)
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            while !stop.load(ordering: .relaxed) {
+                chmod(project, 0o000)
+                chmod(project, 0o700)
+            }
+            done.signal()
+        }
+        var given = 0
+        for _ in 0..<400 {
+            if (try? ProjectShare.validated(project + "/link", storeRoot: store)) != nil {
+                given += 1
+            }
+        }
+        stop.store(true, ordering: .relaxed)
+        done.wait()
+        #expect(given == 0)
+    }
+
     /// Where the walk ends is what realpath says, for paths through links nobody in a box can
     /// make and names written in another case.
     @Test func theWalkEndsWhereRealpathDoes() throws {

@@ -94,7 +94,8 @@ public enum ProjectShare {
 
     /// The canonical folder for `path`, or why it cannot be shared: the session rules (exists,
     /// a folder, not the disk or the home folder or a folder containing it, clear of the
-    /// agent-vm store), nothing inside ~/Library or a hidden folder of the home folder
+    /// agent-vm store), with `checkLinks` a folder whose place on its volume can be found (the
+    /// rules after it go by that place), nothing inside ~/Library or a hidden folder of the home folder
     /// (keychains, keys, application data), nothing in the folders of programs the Mac runs
     /// or holding one unless `readOnly` (`systemFolder(of:)`, `systemFolder(heldBy:)`, ~/bin,
     /// ~/Applications), never /dev or /cores, not a temporary folder itself or the folder
@@ -129,6 +130,15 @@ public enum ProjectShare {
         // The share is mounted on the parent folder, which cannot be the guest's root.
         guard (project as NSString).deletingLastPathComponent != "/" else {
             throw AgentVMError.unsuitableProject(path: project, reason: "a folder directly in / cannot be shared; move it one level down")
+        }
+        // Several rules below go by where the folder is on its volume (`FileSystem.physicalPath`),
+        // and each is skipped without that place. A folder that cannot be opened even to enter
+        // it has none, so it is refused here: a rule that could not be checked has not passed.
+        // Not without `checkLinks`, where nothing is shared: the walk above must still take a
+        // folder a box shuts for a moment for one a box can be given (or it would follow the
+        // box's link there), and a folder shut since it was shared must still be unshared.
+        guard !checkLinks || FileSystem.physicalPath(project) != nil else {
+            throw AgentVMError.unsuitableProject(path: project, reason: "it cannot be opened, so the sharing rules cannot be checked for it; give yourself permission to enter it (chmod u+x) or, if macOS keeps it private, allow the app you run agent-vm from to use it (System Settings, Privacy & Security), and share it again")
         }
         // By file identity, not by path (see FileSystem.identity); the home folder and the
         // folders above it are refused by the session rules already.

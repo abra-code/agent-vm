@@ -66,9 +66,10 @@ enum FileSystem {
     static func physicalPath(_ path: String) -> String? {
         // O_EVTONLY reads nothing, but the open still needs read permission. A folder its owner
         // may enter and not list (mode 311) is opened for searching instead, so the rules that
-        // go by this path are not skipped for it.
+        // go by this path are not skipped for it. The same when the system, not the folder's
+        // mode, denies reading (EPERM).
         var descriptor = open(path, O_EVTONLY | O_CLOEXEC)
-        if descriptor < 0, errno == EACCES {
+        if descriptor < 0, errno == EACCES || errno == EPERM {
             descriptor = open(path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
         }
         guard descriptor >= 0 else {
