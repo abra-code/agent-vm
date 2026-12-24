@@ -37,6 +37,128 @@ import Testing
         #expect(try scratch.store.report(id: session.id).isEmpty)
     }
 
+    /// A quarantine attribute taken off or rewritten during the session is flagged, on a file
+    /// and on a folder (an application's), whether or not anything else changed; undo puts it
+    /// back. An attribute that is still there, and an entry that never had one, are no change.
+    @Test func aRemovedQuarantineAttributeIsFlaggedAndUndone() throws {
+        let scratch = try Scratch()
+        try scratch.populate()
+        let name = ChangeScanner.quarantineAttribute
+        let value = Array("0083;67a1b2c3;Safari;1B2C3D4E-0000-4000-8000-123456789ABC".utf8)
+        func quarantine(_ path: String) -> [UInt8]? {
+            if case let .value(found) = ChangeScanner.quarantine(at: path) {
+                return found
+            }
+            return nil
+        }
+        #expect(ChangeScanner.quarantine(at: scratch.path("README.md")) == .none)
+        #expect(ChangeScanner.quarantine(at: scratch.path("missing")) == .unreadable)
+        try scratch.write("Tool.app/Contents/MacOS/tool", "#!/bin/sh\n")
+        try scratch.write("kept.sh", "#!/bin/sh\n")
+        for entry in ["build.sh", "README.md", "kept.sh", "Tool.app", "Tool.app/Contents/MacOS/tool"] {
+            #expect(setxattr(scratch.path(entry), name, value, value.count, 0, XATTR_NOFOLLOW) == 0, "\(entry)")
+        }
+        let session = try scratch.store.start(project: scratch.project.path)
+        // The snapshot keeps it, on files and on folders.
+        #expect(quarantine(session.snapshotPath + "/build.sh") == value)
+        #expect(quarantine(session.snapshotPath + "/Tool.app") == value)
+        var report = try scratch.store.report(id: session.id)
+        #expect(report.changes.isEmpty)
+
+        // Taken off a file, rewritten on another (as approved), taken off the application
+        // folder, and off a file whose content changes too. One is only touched.
+        #expect(removexattr(scratch.path("build.sh"), name, XATTR_NOFOLLOW) == 0)
+        let approved = Array("00c3;67a1b2c3;Safari;1B2C3D4E-0000-4000-8000-123456789ABC".utf8)
+        #expect(setxattr(scratch.path("Tool.app/Contents/MacOS/tool"), name, approved, approved.count, 0, XATTR_NOFOLLOW) == 0)
+        #expect(removexattr(scratch.path("Tool.app"), name, XATTR_NOFOLLOW) == 0)
+        try scratch.write("README.md", "rewritten\n")
+        #expect(removexattr(scratch.path("README.md"), name, XATTR_NOFOLLOW) == 0)
+        #expect(setxattr(scratch.path("kept.sh"), "user.note", [1], 1, 0, XATTR_NOFOLLOW) == 0)
+        #expect(setxattr(scratch.path("Sources"), "user.note", [1], 1, 0, XATTR_NOFOLLOW) == 0)
+        report = try scratch.store.report(id: session.id)
+        #expect(change(report, "build.sh")?.kind == .metadata)
+        #expect(rules(change(report, "build.sh")).contains("quarantine-removed"))
+        #expect(change(report, "build.sh")?.highestSeverity == .medium)
+        #expect(change(report, "Tool.app")?.kind == .metadata)
+        #expect(rules(change(report, "Tool.app")).contains("quarantine-removed"))
+        #expect(rules(change(report, "Tool.app/Contents/MacOS/tool")).contains("quarantine-removed"))
+        #expect(change(report, "README.md")?.kind == .modified)
+        #expect(rules(change(report, "README.md")).contains("quarantine-removed"))
+        #expect(change(report, "kept.sh") == nil)
+        #expect(change(report, "Sources") == nil)
+        #expect(report.summary.flaggedMedium >= 3)
+
+        // One file on its own, then the rest: each put back in the project as it is.
+        let one = try scratch.store.undo(id: session.id, paths: ["build.sh"])
+        #expect(one.restore?.failed == [:] && one.restore?.remaining == 0)
+        #expect(quarantine(scratch.path("build.sh")) == value)
+        #expect(quarantine(scratch.path("Tool.app")) == nil)
+        let rest = try scratch.store.undo(id: session.id)
+        #expect(rest.restore?.failed == [:] && rest.session.record.state == .undone)
+        for entry in ["build.sh", "README.md", "kept.sh", "Tool.app", "Tool.app/Contents/MacOS/tool"] {
+            #expect(quarantine(scratch.path(entry)) == value, "\(entry)")
+        }
+    }
+
+    /// The attribute of a folder is put back in place whatever else the agent did to the folder,
+    /// and a read-only folder that still has it can be undone; the project folder's own counts
+    /// too. Nothing else changes here: the attribute alone moves the change time.
+    @Test func aFoldersQuarantineAttributeIsPutBackInPlace() throws {
+        let scratch = try Scratch()
+        try scratch.populate()
+        let name = ChangeScanner.quarantineAttribute
+        let value = Array("0083;67a1b2c3;Safari;".utf8)
+        let kept = ChangeScanner.AttributeValue.value(value)
+        for folder in ["readonly", "locked", "bare"] {
+            try scratch.write(folder + "/file", "x\n")
+        }
+        for entry in ["readonly", "locked", "bare", "Sources/App/main.swift"] {
+            #expect(setxattr(scratch.path(entry), name, value, value.count, 0, XATTR_NOFOLLOW) == 0, "\(entry)")
+        }
+        #expect(setxattr(scratch.project.path, name, value, value.count, 0, XATTR_NOFOLLOW) == 0)
+        for folder in ["readonly", "bare"] {
+            #expect(chmod(scratch.path(folder), 0o555) == 0)
+        }
+        let session = try scratch.store.start(project: scratch.project.path)
+
+        #expect(removexattr(scratch.path("Sources/App/main.swift"), name, XATTR_NOFOLLOW) == 0)
+        #expect(chmod(scratch.path("readonly"), 0o755) == 0) // the attribute stays
+        #expect(chmod(scratch.path("bare"), 0o755) == 0)
+        #expect(removexattr(scratch.path("bare"), name, XATTR_NOFOLLOW) == 0)
+        #expect(removexattr(scratch.path("locked"), name, XATTR_NOFOLLOW) == 0)
+        #expect(chmod(scratch.path("locked"), 0o555) == 0)
+        #expect(chflags(scratch.path("locked"), UInt32(UF_IMMUTABLE)) == 0)
+        var report = try scratch.store.report(id: session.id)
+        #expect(report.changes.map(\.path) == ["Sources/App/main.swift", "bare", "locked", "readonly"])
+        #expect(rules(change(report, "Sources/App/main.swift")) == ["quarantine-removed"])
+        #expect(rules(change(report, "readonly")) == [])
+
+        // The project folder's own.
+        #expect(removexattr(scratch.project.path, name, XATTR_NOFOLLOW) == 0)
+        report = try scratch.store.report(id: session.id)
+        #expect(rules(change(report, ".")) == ["quarantine-removed"])
+
+        let outcome = try scratch.store.undo(id: session.id)
+        #expect(outcome.restore?.failed == [:] && outcome.session.record.state == .undone)
+        for entry in ["readonly", "locked", "bare", "Sources/App/main.swift"] {
+            #expect(ChangeScanner.quarantine(at: scratch.path(entry)) == kept, "\(entry)")
+        }
+        #expect(ChangeScanner.quarantine(at: scratch.project.path) == kept)
+        #expect(try FileSystem.status(scratch.path("readonly")).st_mode & 0o7777 == 0o555)
+        #expect(try FileSystem.status(scratch.path("bare")).st_mode & 0o7777 == 0o555)
+        let locked = try FileSystem.status(scratch.path("locked"))
+        #expect(locked.st_mode & 0o7777 == 0o755 && locked.st_flags & UInt32(UF_IMMUTABLE) == 0)
+    }
+
+    /// An agent still running can put a FIFO where a file was; reading its attribute does not
+    /// wait for something to write to it.
+    @Test(.timeLimit(.minutes(1))) func readingAnAttributeDoesNotWaitOnAFIFO() throws {
+        let scratch = try Scratch()
+        #expect(mkfifo(scratch.path("pipe"), 0o600) == 0)
+        let project = try #require(EntriesBelow(scratch.project.path))
+        #expect(project.attribute("pipe", ChangeScanner.quarantineAttribute, isFolder: false) == .none)
+    }
+
     /// macOS marks files and folders it tracks as documents with UF_TRACKED, and a clone does
     /// not get the flag: such entries are not changes, while a flag someone sets on purpose
     /// (hidden) is one, and undo leaves the tracking flag where it was.

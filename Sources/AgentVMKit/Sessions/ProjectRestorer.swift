@@ -346,10 +346,27 @@ enum ProjectRestorer {
         try FileSystem.cloneTree(source, to: target)
     }
 
-    /// Gives a folder the snapshot's permissions and user flags. An immutable folder accepts no
-    /// chmod, so the lock flags are cleared first and the snapshot's flags applied last.
+    /// Gives a folder the snapshot's permissions, user flags and quarantine attribute. An
+    /// immutable folder accepts no chmod, so the lock flags are cleared first and the
+    /// snapshot's flags applied last.
     private static func restoreFolderMetadata(from snapshotFolder: String, to folder: Int32, name: String) throws {
         let wanted = try FileSystem.status(snapshotFolder)
+        // A file gets the attribute back with the snapshot's clone; a folder is fixed in place,
+        // when its attribute differs. A folder that is read-only, locked or denied with an ACL
+        // accepts none, so it is opened up for that and gets its state back; before the
+        // permissions below, which may be read-only ones.
+        let kept = ChangeScanner.quarantine(at: snapshotFolder)
+        let now = ChangeScanner.attribute { buffer, size in fgetxattr(folder, ChangeScanner.quarantineAttribute, buffer, size, 0, 0) }
+        if case let .value(value) = kept, now != kept {
+            let saved = try FileSystem.unlockEntry(descriptor: folder, name: name)
+            let status = fsetxattr(folder, ChangeScanner.quarantineAttribute, value, value.count, 0, 0)
+            let code = errno
+            FileSystem.restoreEntry(descriptor: folder, saved)
+            saved.free()
+            guard status == 0 else {
+                throw AgentVMError.system(operation: "restore the quarantine attribute of \(name)", code: code)
+            }
+        }
         let current = try FileSystem.statusRemovingUnreadableACL(descriptor: folder, name: name)
         let userLockFlags = UInt32(UF_IMMUTABLE | UF_APPEND)
         if current.st_flags & userLockFlags != 0 {

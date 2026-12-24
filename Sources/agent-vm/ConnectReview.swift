@@ -16,7 +16,8 @@ enum ConnectReview {
         case .deleted: return "deleted"
         case .modified: return "modified"
         case .typeChanged: return "new type"
-        case .metadata: return "permissions"
+        // Not only permissions when the quarantine attribute went: the flag's line says which.
+        case .metadata: return change.flags.contains { $0.rule == "quarantine-removed" } ? "attributes" : "permissions"
         }
     }
 

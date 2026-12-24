@@ -212,6 +212,23 @@ final class EntriesBelow {
         return ChangeScanner.symlinkTarget(at: holder, name)
     }
 
+    /// The extended attribute `name` of the file or folder at `relative`; `unreadable` also
+    /// when the entry cannot be opened.
+    func attribute(_ relative: String, _ name: String, isFolder: Bool) -> ChangeScanner.AttributeValue {
+        // O_EVTONLY reads no content, and still needs read permission: a folder that may only
+        // be entered is opened for that. O_NONBLOCK: an agent still running could swap the
+        // entry for a FIFO, on which even this open waits.
+        var descriptor = open(relative, O_EVTONLY | O_NONBLOCK)
+        if descriptor < 0, isFolder {
+            descriptor = open(relative, Self.folderFlags | O_DIRECTORY)
+        }
+        guard descriptor >= 0 else {
+            return .unreadable
+        }
+        defer { close(descriptor) }
+        return ChangeScanner.attribute { buffer, size in fgetxattr(descriptor, name, buffer, size, 0, 0) }
+    }
+
     /// The APFS clone id of the file at `relative`.
     func cloneID(_ relative: String) -> UInt64? {
         return ChangeScanner.cloneID { request, buffer, size in
@@ -399,10 +416,13 @@ enum ChangeScanner {
                 continue
             }
             let metadataDiffers = new.mode != old.mode || (new.flags & FileSystem.comparedFlags) != (old.flags & FileSystem.comparedFlags)
+            // Taking the attribute off sets the entry's change time, so only these are asked.
+            let unquarantined = (new.type == .file || new.type == .directory)
+                && quarantineRemoved(session.snapshotPath + "/" + path, project, path, isFolder: new.type == .directory)
             switch new.type {
             case .directory:
-                if metadataDiffers {
-                    changes.append(makeChange(repositories, path, .metadata, new: new, old: old, target: nil))
+                if metadataDiffers || unquarantined {
+                    changes.append(makeChange(repositories, path, .metadata, new: new, old: old, target: nil, quarantineRemoved: unquarantined))
                 }
             case .symlink:
                 let newTarget = project?.symlinkTarget(path)
@@ -441,9 +461,9 @@ enum ChangeScanner {
                     }
                 }
                 if contentDiffers {
-                    changes.append(makeChange(repositories, path, .modified, new: new, old: old, target: nil))
-                } else if metadataDiffers {
-                    changes.append(makeChange(repositories, path, .metadata, new: new, old: old, target: nil))
+                    changes.append(makeChange(repositories, path, .modified, new: new, old: old, target: nil, quarantineRemoved: unquarantined))
+                } else if metadataDiffers || unquarantined {
+                    changes.append(makeChange(repositories, path, .metadata, new: new, old: old, target: nil, quarantineRemoved: unquarantined))
                 }
             }
         }
@@ -465,17 +485,25 @@ enum ChangeScanner {
             changes.append(makeChange(repositories, path, .deleted, new: nil, old: old, target: nil))
         }
 
-        // The project folder itself (the walks skip their roots): permissions or flags the agent
-        // changed on it are reported as ".", which undo puts back.
+        // The project folder itself (the walks skip their roots): permissions, flags or a
+        // quarantine attribute the agent changed on it are reported as ".", which undo puts back.
         // Not with git folders only: the snapshot's own folder is not a copy of it then.
         if !gitOnly, let rootBefore = try? FileSystem.status(session.snapshotPath),
-           let rootAfter = rootNow,
-           rootBefore.st_mode & 0o7777 != rootAfter.st_mode & 0o7777
-            || (rootBefore.st_flags & FileSystem.comparedFlags) != (rootAfter.st_flags & FileSystem.comparedFlags) {
-            changes.append(Change(path: ".", kind: .metadata, type: .directory, previousType: nil, size: nil,
-                                  previousSize: nil, symlinkTarget: nil, entriesInside: nil, coveredByAncestor: false,
-                                  flags: [RiskFlag(rule: "project-folder", severity: .medium,
-                                                   reason: "permissions or flags of the project folder itself changed")]))
+           let rootAfter = rootNow {
+            var flags: [RiskFlag] = []
+            if rootBefore.st_mode & 0o7777 != rootAfter.st_mode & 0o7777
+                || (rootBefore.st_flags & FileSystem.comparedFlags) != (rootAfter.st_flags & FileSystem.comparedFlags) {
+                flags.append(RiskFlag(rule: "project-folder", severity: .medium,
+                                      reason: "permissions or flags of the project folder itself changed"))
+            }
+            if rootChanged, quarantineRemoved(session.snapshotPath, project, ".", isFolder: true) {
+                flags.append(RiskRules.quarantineFlag)
+            }
+            if !flags.isEmpty {
+                changes.append(Change(path: ".", kind: .metadata, type: .directory, previousType: nil, size: nil,
+                                      previousSize: nil, symlinkTarget: nil, entriesInside: nil, coveredByAncestor: false,
+                                      flags: flags))
+            }
         }
 
         // Fill in how many entries each covering change stands for.
@@ -573,7 +601,7 @@ enum ChangeScanner {
             // the project, a new hard link) before what only matches a path rule, which an
             // install makes by the hundred; then by path. At most `leftOutListed`.
             func rank(_ change: Change) -> Int {
-                return change.flags.contains { ["setuid", "symlink-escape", "executable", "hard-link"].contains($0.rule) } ? 1 : 0
+                return change.flags.contains { ["setuid", "symlink-escape", "executable", "hard-link", "quarantine-removed"].contains($0.rule) } ? 1 : 0
             }
             leftOutChanges.sort { ($0.highestSeverity ?? .info, rank($0), $1.path) > ($1.highestSeverity ?? .info, rank($1), $0.path) }
             leftOutChanges = Array(leftOutChanges.prefix(Self.leftOutListed))
@@ -594,11 +622,11 @@ enum ChangeScanner {
     }
 
     private static func makeChange(_ repositories: Set<String>, _ path: String, _ kind: ChangeKind, new: TreeEntryInfo?,
-                                   old: TreeEntryInfo?, target: String?) -> Change {
+                                   old: TreeEntryInfo?, target: String?, quarantineRemoved: Bool = false) -> Change {
         let type = (new ?? old)!.type
         let flags = RiskRules.flags(for: path, kind: kind, type: type, mode: new?.mode ?? old?.mode,
                                     previousMode: old?.mode, symlinkTarget: target, linkCount: new?.linkCount,
-                                    repositories: repositories)
+                                    repositories: repositories, quarantineRemoved: quarantineRemoved)
         return Change(path: path, kind: kind, type: type,
                       previousType: kind == .typeChanged ? old?.type : nil,
                       size: new?.size, previousSize: old?.size, symlinkTarget: target,
@@ -1126,6 +1154,54 @@ enum ChangeScanner {
             return min(max(found, position), size)
         }
         return errno == ENXIO ? size : position
+    }
+
+    /// The extended attribute macOS puts on what a browser, a mail program or AirDrop saved,
+    /// and on what an archive of such a file unpacks to. Gatekeeper checks a program that has
+    /// it when the program is first opened, and one without it not at all.
+    static let quarantineAttribute = "com.apple.quarantine"
+
+    /// True when the snapshot's file or folder has the quarantine attribute and the project's
+    /// does not have the same one: taken off, or rewritten (its value also says whether the
+    /// user already agreed to open the item). Also when the project's cannot be read: nothing
+    /// is shown to be unchanged then. An entry that had none is not asked about; a new file
+    /// without one is what the "executable" flag is about.
+    static func quarantineRemoved(_ snapshot: String, _ project: EntriesBelow?, _ relative: String, isFolder: Bool) -> Bool {
+        let kept = quarantine(at: snapshot)
+        guard case .value = kept else {
+            // None in the snapshot, or one that cannot be read there: nothing to compare with.
+            return false
+        }
+        guard let project else {
+            return true
+        }
+        return project.attribute(relative, quarantineAttribute, isFolder: isFolder) != kept
+    }
+
+    /// The quarantine attribute of the entry at `path` itself (a symlink is not followed).
+    static func quarantine(at path: String) -> AttributeValue {
+        return attribute { buffer, size in getxattr(path, quarantineAttribute, buffer, size, 0, XATTR_NOFOLLOW) }
+    }
+
+    /// One extended attribute of one entry, as far as it can be told.
+    enum AttributeValue: Equatable {
+        case value([UInt8])
+        /// The entry has no attribute by that name.
+        case none
+        /// It cannot be read, or is longer than 4096 bytes (the quarantine attribute is
+        /// under 100).
+        case unreadable
+    }
+
+    /// What `fetch` (getxattr or fgetxattr for one attribute, into a buffer of the size
+    /// given) returned.
+    static func attribute(_ fetch: (UnsafeMutableRawPointer, Int) -> Int) -> AttributeValue {
+        var value = [UInt8](repeating: 0, count: 4096)
+        let length = value.withUnsafeMutableBytes { fetch($0.baseAddress!, $0.count) }
+        if length < 0 {
+            return errno == ENOATTR ? .none : .unreadable
+        }
+        return .value(Array(value.prefix(length)))
     }
 
     /// True when both regular files are clones sharing the same data (the same APFS clone id):

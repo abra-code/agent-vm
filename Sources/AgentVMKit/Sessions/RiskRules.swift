@@ -191,6 +191,10 @@ public enum RiskRules {
         return text.folding(options: .caseInsensitive, locale: nil).precomposedStringWithCanonicalMapping
     }
 
+    /// Also for the project folder itself, whose flags the report makes.
+    static let quarantineFlag = RiskFlag(rule: "quarantine-removed", severity: .medium,
+                                         reason: "quarantine attribute removed or changed: Gatekeeper will not check this downloaded item when it is opened")
+
     /// Flags for one changed entry. `kind` and the modes describe the change; `symlinkTarget` is
     /// the new target when the entry is (now) a symlink. `repositories` are the folders that
     /// hold a git repository without being named `.git` (`ChangeScanner.repositories`), folded;
@@ -202,7 +206,8 @@ public enum RiskRules {
                       previousMode: UInt16?,
                       symlinkTarget: String?,
                       linkCount: UInt16?,
-                      repositories: Set<String> = []) -> [RiskFlag] {
+                      repositories: Set<String> = [],
+                      quarantineRemoved: Bool = false) -> [RiskFlag] {
         let relative = folded(path)
         let components = RelativePath.components(relative)
         var gitComponents = components
@@ -256,6 +261,12 @@ public enum RiskRules {
                 result.append(RiskFlag(rule: "hard-link", severity: .medium,
                                        reason: "new hard link: the same file is reachable under another name"))
             }
+        }
+
+        // `quarantineRemoved`: the entry had the quarantine attribute when the session began
+        // and does not have the same one now (`ChangeScanner.quarantineRemoved`).
+        if kind != .deleted, quarantineRemoved {
+            result.append(quarantineFlag)
         }
 
         // Every change to a dotfile or dot-folder that no specific rule covered: these are
