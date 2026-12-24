@@ -688,6 +688,10 @@ struct ConnectRunner {
                         // The session's exec need not say it again.
                         setenv(ExecRunner.foldersNotedVariable, "1", 1)
                     }
+                    if let warning = ExecRunner.nestedSharesWarning(box: name, project: project, readOnly: readOnly, store: boxStore) {
+                        print("Warning: \(warning)")
+                        setenv(ExecRunner.foldersNotedVariable, "1", 1)
+                    }
                 case let .snapshot(project, gitOnly):
                     let (taken, signal) = try snapshot(project, gitOnly: gitOnly, store: sessions, terminal: terminal)
                     session = taken

@@ -66,7 +66,8 @@ struct ExecRunner {
         return GuestTrouble.found(in: box).map { "\n\($0.words(for: box))" } ?? ""
     }
 
-    /// Set by avm for its session's child, after avm gave `otherFoldersNotice` itself.
+    /// Set by avm for its session's child, after avm gave `otherFoldersNotice` or
+    /// `nestedSharesWarning` itself.
     static let foldersNotedVariable = "AGENT_VM_FOLDERS_NOTED"
 
     /// What a program started on `project` should know when the box shares other folders too:
@@ -80,6 +81,17 @@ struct ExecRunner {
         return "box \(box) also shares \(others.map(ConnectRunner.tilde).joined(separator: ", ")); every program in it can read all of "
             + "them and change those shared for writing. What a session's programs change in another session's folder shows in that "
             + "session's report, and its undo takes it back. A box of its own keeps a project apart."
+    }
+
+    /// What to say when another running box shares a folder above `project` for writing, or one
+    /// inside it while `project` is shared for writing (`NestedShares`); nil when none does.
+    static func nestedSharesWarning(box: String, project: String, readOnly: Bool, store: BoxStore) -> String? {
+        guard let boxes = try? store.list().boxes, boxes.count > 1 else {
+            return nil
+        }
+        let found = NestedShares.findings(project: project, readOnly: readOnly, box: box, among: boxes)
+        // The names are those of folders on the Mac, which a box may have made: no terminal controls from them.
+        return NestedShares.warning(found, project: project, box: box) { Printable.line(ConnectRunner.tilde($0), limit: 1024) }
     }
 
     private func runInBox() throws -> Never {
@@ -146,6 +158,12 @@ struct ExecRunner {
         if let projectPath, ProcessInfo.processInfo.environment[Self.foldersNotedVariable] == nil,
            let notice = Self.otherFoldersNotice(box: box.name, project: projectPath, folders: BoxStatus.from(status).sharedFolders) {
             Stderr.write("agent-vm: note: \(notice)\n")
+        }
+        // Another running box with a folder around or inside this one, the outer one for
+        // writing: said the same way, once.
+        if let projectPath, ProcessInfo.processInfo.environment[Self.foldersNotedVariable] == nil,
+           let warning = Self.nestedSharesWarning(box: box.name, project: projectPath, readOnly: readOnly, store: store) {
+            Stderr.write("agent-vm: warning: \(warning)\n")
         }
 
         let log = ExecLog(url: box.execLogURL)
