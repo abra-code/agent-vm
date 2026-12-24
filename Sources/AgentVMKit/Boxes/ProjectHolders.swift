@@ -56,9 +56,17 @@ public enum ProjectHolders {
     /// With `take` false nothing is taken away: the answer is the boxes that would be left
     /// with the project, as far as can be told before trying. An undo asks that way first,
     /// so that one that is refused has changed nothing in any box. `taken` is called for each
-    /// folder a box gave up.
+    /// folder a box gave up. `waiting` is called, on another thread and at most once for a
+    /// folder, when a box has not answered within `waitNoticeAfter` seconds: giving a folder
+    /// up can take minutes. `later` is what runs the notice after that time (tests pass
+    /// their own, to decide when it comes due).
     public static func release(_ project: String, from boxes: [Box], readOnlyToo: Bool = false, take: Bool = true,
                                attempts: Int = 4, pause: useconds_t = 300_000,
+                               waitNoticeAfter: Double = 3,
+                               waiting: @escaping @Sendable (_ box: String, _ folder: String) -> Void = { _, _ in },
+                               later: (_ seconds: Double, _ notice: DispatchWorkItem) -> Void = { seconds, notice in
+                                   DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: notice)
+                               },
                                taken: (_ box: String, _ folder: String) -> Void = { _, _ in }) -> [Holder] {
         var holders: [Holder] = []
         for box in boxes where box.isRunning {
@@ -94,8 +102,18 @@ public enum ProjectHolders {
                     continue
                 }
                 do {
+                    // A box can take minutes to give a folder up (its guest has to let go of
+                    // it first). `waiting` is told once when the answer is slow, from another
+                    // thread, so the caller can say what it is waiting for.
+                    let boxName = box.name
+                    let folderPath = folder.path
+                    let slow = DispatchWorkItem { waiting(boxName, folderPath) }
+                    later(waitNoticeAfter, slow)
+                    defer { slow.cancel() }
                     let response = try ControlClient.request(ControlRequest(op: .unshare, path: folder.path), path: box.controlSocketPath,
                                                              timeout: ControlClient.shareTimeout)
+                    // Answered: not left to come due while `taken` runs.
+                    slow.cancel()
                     if response.ok {
                         taken(box.name, folder.path)
                     } else {

@@ -208,4 +208,65 @@ import Testing
         #expect(holders.last?.reason?.contains("older than 0.7.27") == true)
         #expect(idle.handler.unshared == [Self.project] && old.handler.unshared.isEmpty)
     }
+
+    /// Collects what `waiting` is told, from the thread it is told on.
+    final class Waits: @unchecked Sendable {
+        private let lock = NSLock()
+        private var said: [String] = []
+        func add(_ line: String) {
+            lock.lock()
+            said.append(line)
+            lock.unlock()
+        }
+        var lines: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return said
+        }
+    }
+
+    /// No waiting in this test: it is handed each notice and decides when it comes due.
+    @Test func aBoxSlowToGiveAFolderUpIsNamedOnceMeanwhile() throws {
+        let fixture = try BoxScratch()
+        let slow = try RunningBox("b1", in: fixture, SharingHandler([[shared(0)]]))
+        let quick = try RunningBox("b2", in: fixture, SharingHandler([[shared(0)]]))
+        let waits = Waits()
+
+        // Due before the box has answered: the box and the folder are named, once.
+        var delays: [Double] = []
+        var taken: [String] = []
+        var holders = ProjectHolders.release(Self.project, from: [slow.box], pause: 1000, waitNoticeAfter: 3,
+                                             waiting: { waits.add("\($0) \($1)") },
+                                             later: { seconds, notice in
+                                                 delays.append(seconds)
+                                                 notice.perform()
+                                             },
+                                             taken: { box, _ in taken.append(box) })
+        #expect(holders.isEmpty)
+        #expect(delays == [3])
+        #expect(taken == ["b1"])
+        #expect(waits.lines == ["b1 \(Self.project)"])
+
+        // Due only after the box answered, while `taken` still runs: nothing is said.
+        var pending: [DispatchWorkItem] = []
+        holders = ProjectHolders.release(Self.project, from: [quick.box], pause: 1000,
+                                         waiting: { waits.add("\($0) \($1)") },
+                                         later: { _, notice in pending.append(notice) },
+                                         taken: { box, _ in
+                                             taken.append(box)
+                                             pending.forEach { $0.perform() }
+                                         })
+        #expect(holders.isEmpty)
+        #expect(taken == ["b1", "b2"])
+        #expect(pending.count == 1)
+        pending.forEach { $0.perform() }
+        #expect(waits.lines == ["b1 \(Self.project)"])
+
+        // Asked only, nothing is waited for.
+        var asked = 0
+        let left = ProjectHolders.release(Self.project, from: [slow.box, quick.box], take: false, pause: 1000,
+                                          waiting: { waits.add("\($0) \($1)") }, later: { _, _ in asked += 1 })
+        #expect(left.isEmpty && asked == 0)
+        #expect(waits.lines.count == 1)
+    }
 }

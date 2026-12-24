@@ -514,7 +514,9 @@ struct SessionCommand: ParsableCommand {
             if let refusal = ProjectHolders.refusal(asked, wholeTree: wholeTree, forced: force, quoted: quoted) {
                 throw AgentVMError.supervisorRefused("session \(id) is not undone: \(refusal)")
             }
-            let holders = ProjectHolders.release(project, from: boxes, readOnlyToo: wholeTree, taken: { box, folder in
+            let holders = ProjectHolders.release(project, from: boxes, readOnlyToo: wholeTree, waiting: { box, folder in
+                Stderr.write("Waiting for box \(box) to give up \(Printable.line(folder, limit: 1024)); it can take up to \(ControlClient.shareTimeout / 60) minutes\n")
+            }, taken: { box, folder in
                 Stderr.write("Took \(quoted(folder)) away from box \(box), where no program ran on it\n")
             }) + unreadable
             // A program started meanwhile, or a box that would not give the folder up.
