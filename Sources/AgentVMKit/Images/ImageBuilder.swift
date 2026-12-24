@@ -262,7 +262,9 @@ public final class ImageBuilder {
     /// taken on first sight, and the new account's password is sent to it. A box with an open
     /// network is on that network and could answer in the guest's place, so no macOS image is
     /// built while one runs: checked when the build starts, and again right before the
-    /// sign-in (`beforeSignIn`), since the installation in between takes many minutes.
+    /// sign-in and each further attempt of it (`beforeSignIn`), since the installation in
+    /// between takes many minutes. An earlier attempt may have sent the password already, so
+    /// the message says only that no sign-in was completed.
     public func checkNoOpenBox(beforeSignIn: Bool = false) throws {
         let open = try BoxStore(root: store.root).runningWithOpenNetwork()
         guard let first = open.first else {
@@ -272,7 +274,7 @@ public final class ImageBuilder {
         let stop = open.map { "agent-vm box stop \($0)" }.joined(separator: "; ")
         // A rebuild (`shownName`) leaves the image itself as it was: that one is not to be deleted.
         let again = shownName == nil ? "delete the image and build again" : "run the rebuild again"
-        let next = beforeSignIn ? "this build was stopped before the sign-in: \(again)" : "then build again"
+        let next = beforeSignIn ? "this build was stopped before the sign-in was completed: \(again)" : "then build again"
         throw AgentVMError.hostNotReady("\(who) with an open network, and a macOS image is not built meanwhile. "
             + "The first sign-in to the new system goes over the Mac's shared network, where such a box could answer in its place and be sent the new account's password. "
             + "Stop \(open.count == 1 ? "it" : "them") first (\(stop)); \(next)")
@@ -1636,6 +1638,12 @@ public final class ImageBuilder {
         var lastError: Error = AgentVMError.guestUnreachable("no login attempt")
         for attempt in 1...attempts {
             try checkCanceled()
+            // The caller looked right before the first attempt. The attempts go on for half a
+            // minute, and until one succeeds nothing is known of who answers at the address:
+            // a box started with an open network meanwhile stops the build like one before.
+            if attempt > 1 {
+                try checkNoOpenBox(beforeSignIn: true)
+            }
             do {
                 let output = try await ssh.check("/usr/bin/id -un; /usr/bin/sw_vers -buildVersion; /usr/bin/stat -f %Su /dev/console")
                 let lines = output.split(whereSeparator: \.isNewline).map(String.init)
