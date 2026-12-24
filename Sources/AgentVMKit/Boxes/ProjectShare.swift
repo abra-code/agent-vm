@@ -185,6 +185,47 @@ public enum ProjectShare {
         return project
     }
 
+    /// Gives `project` (canonical, checked by `validated` just before) to a box with `attach`,
+    /// and takes it away again with `detach` unless the folder at that path is afterwards
+    /// still the one that was there before; returns that folder's identity for `unchanged`.
+    /// The framework opens the folder by its path, a moment after the checks or when the
+    /// guest mounts it, and something that can write above the project (a box holding a
+    /// folder above it) can put a link on the path in between. The folder is identified
+    /// before `attach` and again after it, both times by a walk that refuses any link, and
+    /// checked once more by the rules: a link still there, or another folder in the project's
+    /// place, refuses the share before the box mounts anything. A link that comes and goes
+    /// exactly while the framework opens the path is not seen: this narrows the time for a
+    /// swap and makes most tries visible; it does not say which folder the framework opened.
+    @discardableResult
+    static func attachUnchanged(_ project: String, storeRoot: URL, readOnly: Bool, program: URL? = Bundle.main.executableURL,
+                                attach: () throws -> Void, detach: () -> Void) throws -> [UInt64] {
+        guard let before = FileSystem.folderIdentityWithoutLinks(project) else {
+            throw changedWhileShared(project)
+        }
+        try attach()
+        do {
+            guard unchanged(project, since: before),
+                  try validated(project, storeRoot: storeRoot, readOnly: readOnly, program: program) == project,
+                  unchanged(project, since: before) else {
+                throw changedWhileShared(project)
+            }
+        } catch {
+            detach()
+            throw error
+        }
+        return before
+    }
+
+    /// Whether `project` still names the folder `attachUnchanged` identified, with no link on
+    /// the way to it.
+    static func unchanged(_ project: String, since identity: [UInt64]) -> Bool {
+        FileSystem.folderIdentityWithoutLinks(project) == identity
+    }
+
+    static func changedWhileShared(_ project: String) -> AgentVMError {
+        .unsuitableProject(path: project, reason: "its path changed while it was being shared; a program in a box may be changing it")
+    }
+
     /// `project` (canonical) as the error names it when it is a temporary folder itself:
     /// /private/tmp, or a per-user root in /private/var/folders (the folder of a user's
     /// temporary items, caches or other per-user data, and the two folders above it). Other

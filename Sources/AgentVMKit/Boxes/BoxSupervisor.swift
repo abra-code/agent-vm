@@ -846,8 +846,14 @@ public final class BoxSupervisor {
         guard let tag = ProjectShare.tags(for: guest).first(where: { !used.contains($0) }) else {
             throw AgentVMError.supervisorRefused("box \(box.name) has no free share device for \(project)")
         }
-        try machine.share(tag: tag, directory: URL(fileURLWithPath: project, isDirectory: true), readOnly: readOnly, layout: layout)
+        // Checked once more after the framework has the path, before the guest mounts it.
+        let attached = try ProjectShare.attachUnchanged(project, storeRoot: storeRoot, readOnly: readOnly, attach: {
+            try machine.share(tag: tag, directory: URL(fileURLWithPath: project, isDirectory: true), readOnly: readOnly, layout: layout)
+        }, detach: {
+            try? machine.share(tag: tag, directory: nil, readOnly: false, layout: layout)
+        })
         var mountTried = false
+        var changed = false
         do {
             let requests = ProjectShare.mountRequests(project, guest: guest, readOnly: readOnly, tag: tag)
             try await guestRun(machine, requests[0])
@@ -863,6 +869,11 @@ public final class BoxSupervisor {
             }
             mountTried = true
             try await guestRun(machine, requests[1])
+            // The framework may have opened the folder only for this mount: look once more.
+            guard ProjectShare.unchanged(project, since: attached) else {
+                changed = true
+                throw ProjectShare.changedWhileShared(project)
+            }
             if guest == .linux {
                 // Not fatal: the share works without it, and git says what it misses.
                 let told = try? await guestCapture(machine, ProjectShare.safeDirectoryRequest(state.projects.map(\.path) + [project]))
@@ -876,8 +887,16 @@ public final class BoxSupervisor {
             // and let the unshare that follows a release try again: with several devices, a
             // record nothing ever takes away would hold one for as long as the box runs.
             // Before the mount the path may be some other mount point: leave it alone.
+            // A folder whose path changed is never kept, whatever the guest answers: it may be
+            // the wrong one, and the next request for the project would find it shared already.
+            changed = changed || !ProjectShare.unchanged(project, since: attached)
             let unmounted = mountTried ? try? await guestCapture(machine, ProjectShare.unmountRequest(project, guest: guest)) : nil
-            if !mountTried || unmounted?.report == ExitReport(status: 0) {
+            let released = !mountTried || unmounted?.report == ExitReport(status: 0)
+            if changed, !released {
+                _ = try? await guestCapture(machine, ProjectShare.forcedUnmountRequest(project, guest: guest))
+                log("\(project) could not be unmounted in the box after its path changed; it is taken away regardless")
+            }
+            if released || changed {
                 try? machine.share(tag: tag, directory: nil, readOnly: false, layout: layout)
             } else {
                 state.addProject(SharedProject(path: project, readOnly: readOnly, tag: tag))

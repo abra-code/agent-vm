@@ -1262,6 +1262,141 @@ final class ShortFolder {
         #expect(given == 0)
     }
 
+    /// The folder is looked at again once the framework has its path: unchanged, it stays
+    /// attached, and an attach that fails has nothing to take away.
+    @Test func anUnchangedFolderStaysAttached() throws {
+        let scratch = try Scratch()
+        let store = scratch.root.appendingPathComponent("store")
+        let sub = scratch.project.path + "/sub"
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+        var attached = 0
+        var detached = 0
+        let identity = try ProjectShare.attachUnchanged(sub, storeRoot: store, readOnly: false, attach: { attached += 1 }, detach: { detached += 1 })
+        #expect(identity == FileSystem.identity(sub))
+        #expect(ProjectShare.unchanged(sub, since: identity))
+        try ProjectShare.attachUnchanged(sub, storeRoot: store, readOnly: true, attach: { attached += 1 }, detach: { detached += 1 })
+        #expect(attached == 2 && detached == 0)
+        #expect(throws: AgentVMError.self) {
+            try ProjectShare.attachUnchanged(sub, storeRoot: store, readOnly: false, attach: {
+                throw AgentVMError.virtualMachine(operation: "share a folder", message: "no device")
+            }, detach: { detached += 1 })
+        }
+        #expect(detached == 0)
+        // A folder that is gone is never attached.
+        try FileManager.default.removeItem(atPath: sub)
+        #expect(throws: AgentVMError.self) {
+            try ProjectShare.attachUnchanged(sub, storeRoot: store, readOnly: false, attach: { attached += 1 }, detach: { detached += 1 })
+        }
+        #expect(attached == 2 && detached == 0)
+        #expect(!ProjectShare.unchanged(sub, since: identity))
+        // A folder its owner may not list is looked at all the same.
+        try FileSystem.makeDirectory(sub, mode: 0o311)
+        try ProjectShare.attachUnchanged(sub, storeRoot: store, readOnly: false, attach: { attached += 1 }, detach: { detached += 1 })
+        #expect(attached == 3 && detached == 0)
+    }
+
+    /// What a box holding a folder above the project could do between the last check and the
+    /// framework opening the path: each change that is still there afterwards is taken away
+    /// again and refused.
+    @Test func aFolderChangedWhileAttachingIsTakenAwayAgain() throws {
+        let scratch = try Scratch()
+        let store = scratch.root.appendingPathComponent("store")
+        let other = scratch.root.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        let middle = scratch.project.path + "/middle"
+        let sub = middle + "/sub"
+        let aside = scratch.project.path + "/aside"
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+        let changed = "its path changed while it was being shared"
+        func refusal(readOnly: Bool = false, _ change: () throws -> Void) -> (reason: String, attached: Int, detached: Int) {
+            var attached = 0
+            var detached = 0
+            do {
+                try ProjectShare.attachUnchanged(sub, storeRoot: store, readOnly: readOnly, attach: {
+                    attached += 1
+                    try change()
+                }, detach: { detached += 1 })
+            } catch let AgentVMError.unsuitableProject(_, reason) {
+                return (reason, attached, detached)
+            } catch {
+                return ("\(error)", attached, detached)
+            }
+            return ("", attached, detached)
+        }
+
+        // A link is put in the folder's place and stays.
+        var found = refusal {
+            try FileManager.default.moveItem(atPath: sub, toPath: aside)
+            try FileManager.default.createSymbolicLink(atPath: sub, withDestinationPath: other.path)
+        }
+        #expect(found.reason.contains(changed) && found.attached == 1 && found.detached == 1)
+        // A link there before is never attached, for a read-only share too: it is another
+        // box's link, whatever this one may do.
+        found = refusal {}
+        #expect(found.reason.contains(changed) && found.attached == 0 && found.detached == 0)
+        found = refusal(readOnly: true) {}
+        #expect(found.reason.contains(changed) && found.attached == 0 && found.detached == 0)
+        try FileManager.default.removeItem(atPath: sub)
+        try FileManager.default.moveItem(atPath: aside, toPath: sub)
+        #expect(refusal {}.reason.isEmpty)
+
+        // A folder above it becomes a link to a folder that holds one of the same name.
+        found = refusal {
+            try FileManager.default.moveItem(atPath: middle, toPath: aside)
+            try FileManager.default.createSymbolicLink(atPath: middle, withDestinationPath: other.path)
+        }
+        #expect(found.reason.contains(changed) && found.attached == 1 && found.detached == 1)
+        try FileManager.default.removeItem(atPath: middle)
+        try FileManager.default.moveItem(atPath: aside, toPath: middle)
+        #expect(refusal {}.reason.isEmpty)
+
+        // Another real folder is put in its place.
+        found = refusal {
+            try FileManager.default.moveItem(atPath: sub, toPath: aside)
+            try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: false)
+        }
+        #expect(found.reason.contains(changed) && found.attached == 1 && found.detached == 1)
+
+        // The folder is gone when it is looked at again.
+        found = refusal {
+            try FileManager.default.removeItem(atPath: sub)
+        }
+        #expect(found.reason.contains(changed) && found.attached == 1 && found.detached == 1)
+    }
+
+    /// With a box swapping the folder and a link the whole time, every attach is either kept
+    /// or taken away again, and a kept one found the real folder before and after: the
+    /// identity it returns is never the link's folder.
+    @Test func attachingDuringSwapsKeepsOnlyTheRealFolder() throws {
+        let scratch = try Scratch()
+        let store = scratch.root.appendingPathComponent("store")
+        let other = scratch.root.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let project = scratch.project.path
+        let sub = project + "/sub"
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: project + "/swap", withDestinationPath: other.path)
+        let real = FileSystem.identity(sub)
+        let swapper = LinkSwapper(sub, project + "/swap")
+        var attached = 0
+        var detached = 0
+        var kept = 0
+        var keptOther = 0
+        for _ in 0..<3000 {
+            if let identity = try? ProjectShare.attachUnchanged(sub, storeRoot: store, readOnly: false, attach: { attached += 1 }, detach: { detached += 1 }) {
+                kept += 1
+                if identity != real {
+                    keptOther += 1
+                }
+            }
+        }
+        swapper.finish()
+        #expect(attached == kept + detached)
+        // About half of the tries meet a swap after the attach.
+        #expect(detached > 0)
+        #expect(keptOther == 0)
+    }
+
     /// Where the walk ends is what realpath says, for paths through links nobody in a box can
     /// make and names written in another case.
     @Test func theWalkEndsWhereRealpathDoes() throws {

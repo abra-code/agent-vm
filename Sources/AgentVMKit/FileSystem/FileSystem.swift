@@ -44,6 +44,20 @@ enum FileSystem {
         return [UInt64(UInt32(bitPattern: info.st_dev)), info.st_ino]
     }
 
+    /// Device and inode of the folder `path` names when no part of the path is a symlink; nil
+    /// for a path through a link, for anything that is not a folder, and when it cannot be
+    /// examined. For a canonical path this is the folder the path itself names, never one a
+    /// link swapped in on the way leads to.
+    static func folderIdentityWithoutLinks(_ path: String) -> [UInt64]? {
+        // Not opened: that would need read permission on the folder, even with O_EVTONLY. A
+        // link as the last name is described as itself, so it is not a folder.
+        var info = stat()
+        guard fstatat(AT_FDCWD, path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0, isDirectory(info) else {
+            return nil
+        }
+        return [UInt64(UInt32(bitPattern: info.st_dev)), info.st_ino]
+    }
+
     /// Where the folder at `path` is on its own volume, whatever name it was reached by: the
     /// path the system gives for it without the links between the system's volumes
     /// (/System/Volumes/Data/Users/me for /Users/me). nil when it cannot be opened or named.
