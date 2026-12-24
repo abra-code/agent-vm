@@ -1397,6 +1397,27 @@ final class ShortFolder {
         #expect(keptOther == 0)
     }
 
+    /// The rules that go by where a folder is on its volume need that place for a folder its
+    /// owner may enter and not list, too: such a folder can be shared.
+    @Test func aFolderThatCannotBeListedStillHasItsPlace() throws {
+        let scratch = try Scratch()
+        let store = scratch.root.appendingPathComponent("store")
+        let above = try #require(FileSystem.physicalPath(scratch.project.path))
+        for mode in [mode_t(0o311), mode_t(0o111)] {
+            let folder = scratch.project.path + "/closed-\(String(mode, radix: 8))"
+            try FileSystem.makeDirectory(folder, mode: mode)
+            #expect(FileSystem.physicalPath(folder) == above + "/" + (folder as NSString).lastPathComponent)
+        }
+        // By another name of the same place as well.
+        #expect(FileSystem.physicalPath("/System/Volumes/Data" + scratch.project.path + "/closed-311") == above + "/closed-311")
+        #expect(try ProjectShare.validated(scratch.project.path + "/closed-311", storeRoot: store) == scratch.project.path + "/closed-311")
+        // A file, and what is not there, as before.
+        let file = scratch.project.path + "/file"
+        try Data("x".utf8).write(to: URL(fileURLWithPath: file))
+        #expect(FileSystem.physicalPath(file) == above + "/file")
+        #expect(FileSystem.physicalPath(scratch.project.path + "/missing") == nil)
+    }
+
     /// Where the walk ends is what realpath says, for paths through links nobody in a box can
     /// make and names written in another case.
     @Test func theWalkEndsWhereRealpathDoes() throws {

@@ -64,8 +64,13 @@ enum FileSystem {
     /// Those links make the walk up from /Users/me end at / without meeting the volume the
     /// folder is on, so a folder is known to hold another by these paths.
     static func physicalPath(_ path: String) -> String? {
-        // O_EVTONLY needs no read permission, and the descriptor still names the folder.
-        let descriptor = open(path, O_EVTONLY | O_CLOEXEC)
+        // O_EVTONLY reads nothing, but the open still needs read permission. A folder its owner
+        // may enter and not list (mode 311) is opened for searching instead, so the rules that
+        // go by this path are not skipped for it.
+        var descriptor = open(path, O_EVTONLY | O_CLOEXEC)
+        if descriptor < 0, errno == EACCES {
+            descriptor = open(path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+        }
         guard descriptor >= 0 else {
             return nil
         }
