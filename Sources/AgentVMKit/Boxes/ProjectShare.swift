@@ -111,7 +111,7 @@ public enum ProjectShare {
             // Where a box can write: folders that can be shared writable. A read-only share
             // gives it none, so a link in one is not the box's. Without `program`: another
             // agent-vm (the installed one) may have shared the folder this one runs from.
-            let found = walk(given, isShareable: { (try? validated($0, storeRoot: storeRoot, checkLinks: false, program: nil)) != nil })
+            let found = walk(given, isShareable: { couldBeGiven($0, storeRoot: storeRoot) })
             if case let .crossed(link, target) = found {
                 // The names are the box's to choose: no terminal controls from them.
                 let (link, target) = (Printable.line(link, limit: 1024), Printable.line(target, limit: 1024))
@@ -405,6 +405,79 @@ public enum ProjectShare {
         case resolved(String)
         /// At a name that does not exist or a link that cannot be followed.
         case unresolved
+    }
+
+    /// Whether a box could have been given `folder`, the folder the walk found a link in (a
+    /// path through no link at the moment the walk looked). "No" only when a sharing rule
+    /// refused that very folder. A program in a box can change what is at a path between the
+    /// walk's look and this one, so every other outcome counts as "yes" and the link is not
+    /// followed:
+    /// - the folder could not be looked at (gone, shut from above, no longer a folder): no
+    ///   rule was asked;
+    /// - a rule refused another folder than the one named (the name now leads through a link
+    ///   to a folder that cannot be shared): the answer is about where the link leads;
+    /// - a folder on the path was moved, replaced or shut while the rules looked (the rules
+    ///   look the folder up by its path several times, and a link put in its place for one of
+    ///   those looks gives them another folder under the same name).
+    /// `rules`: the sharing rules, `validated` unless a test puts something in their place.
+    static func couldBeGiven(_ folder: String, storeRoot: URL, rules: ((String) throws -> String)? = nil) -> Bool {
+        let rules = rules ?? { try validated($0, storeRoot: storeRoot, checkLinks: false, program: nil) }
+        // Something else may touch a folder on the path at the same moment (a file made in the
+        // home folder changes it): look again a few times before taking it for a box's doing.
+        for _ in 0..<3 {
+            guard let before = foldersOnPath(folder) else {
+                return true
+            }
+            do {
+                _ = try rules(folder)
+                return true
+            } catch let AgentVMError.unsuitableProject(refused, reason) {
+                if SessionStore.lookupFailureReasons.contains(reason) {
+                    return true
+                }
+                // The rules name the folder as realpath gives it. The walk's name for it has
+                // no link in it, so the two differ at most by case and by the prefixes that
+                // lead to the same place.
+                guard withoutVolumePrefixes(refused.lowercased()) == withoutVolumePrefixes(folder.lowercased()) else {
+                    return true
+                }
+            } catch {
+                return true
+            }
+            if foldersOnPath(folder) == before {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Every folder from / down to `folder`, as `lstat` finds it: its volume, its number there
+    /// and when it last changed. Two equal answers mean none of them was renamed, replaced or
+    /// given other permissions in between, so the path named the same folders all that time:
+    /// each of those changes sets the change time, which nothing can set back (measured on
+    /// APFS: a rename away and back, an exchange of two names, chmod). nil when one of them is
+    /// not a folder (a link, a file, nothing) or is on a volume that is not APFS, where the
+    /// change time is too coarse or not kept to tell.
+    static func foldersOnPath(_ folder: String) -> [[Int64]]? {
+        var found: [[Int64]] = []
+        var path = "/"
+        for name in [""] + folder.split(separator: "/").map(String.init) {
+            path = (path as NSString).appendingPathComponent(name)
+            var info = stat()
+            guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+                return nil
+            }
+            var volume = statfs()
+            guard statfs(path, &volume) == 0 else {
+                return nil
+            }
+            let kind = withUnsafeBytes(of: &volume.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            guard kind == "apfs" else {
+                return nil
+            }
+            found.append([Int64(info.st_dev), Int64(bitPattern: info.st_ino), Int64(info.st_ctimespec.tv_sec), Int64(info.st_ctimespec.tv_nsec)])
+        }
+        return found
     }
 
     /// The walk `linkCrossed` makes, and where it ends.

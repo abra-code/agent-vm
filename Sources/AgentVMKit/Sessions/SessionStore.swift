@@ -706,6 +706,13 @@ public struct SessionStore: Sendable {
 
     // MARK: - Validation
 
+    /// Why `validatedProject` refuses a path it could not look at: no rule was asked about
+    /// the folder. `ProjectShare.couldBeGiven` tells these from a rule's answer.
+    static let notFoundReason = "it does not exist"
+    static let notAFolderReason = "it is not a folder"
+    static let notExaminedReason = "it cannot be examined"
+    static let lookupFailureReasons: Set<String> = [notFoundReason, notAFolderReason, notExaminedReason]
+
     /// Resolves and checks a project path: an existing folder, not `/`, not the home folder or
     /// one of its ancestors, and not overlapping the session store.
     /// The canonical project folder for `path`, or why it cannot be one: it must exist, be a
@@ -724,10 +731,10 @@ public struct SessionStore: Sendable {
         do {
             project = try FileSystem.canonicalPath(expanded)
         } catch {
-            throw AgentVMError.unsuitableProject(path: path, reason: "it does not exist")
+            throw AgentVMError.unsuitableProject(path: path, reason: Self.notFoundReason)
         }
         guard FileSystem.isDirectory(try FileSystem.status(project)) else {
-            throw AgentVMError.unsuitableProject(path: project, reason: "it is not a folder")
+            throw AgentVMError.unsuitableProject(path: project, reason: Self.notAFolderReason)
         }
         guard project != "/" else {
             throw AgentVMError.unsuitableProject(path: project, reason: "the whole disk cannot be a project")
@@ -739,7 +746,7 @@ public struct SessionStore: Sendable {
         // folder above it (/System/Volumes/Data/Users/<me>) must not pass.
         let home = (try? FileSystem.canonicalPath(NSHomeDirectory())) ?? NSHomeDirectory()
         guard let projectID = FileSystem.identity(project) else {
-            throw AgentVMError.unsuitableProject(path: project, reason: "it cannot be examined")
+            throw AgentVMError.unsuitableProject(path: project, reason: Self.notExaminedReason)
         }
         var ancestor = home
         while true {

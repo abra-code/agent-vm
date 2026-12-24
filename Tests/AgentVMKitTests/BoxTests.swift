@@ -1478,6 +1478,155 @@ final class ShortFolder {
         #expect(given == 0)
     }
 
+    /// The question the link walk asks about the folder a link is in has "no" for an answer
+    /// only when a rule refused that very folder. A folder that could not be looked up, or
+    /// that was something else when it was looked at, counts as one a box could have been given.
+    @Test func onlyARuleOnTheFolderItselfSaysABoxCannotHaveIt() throws {
+        let scratch = try Scratch()
+        let store = scratch.root.appendingPathComponent("store")
+        let project = scratch.project.path
+        #expect(ProjectShare.couldBeGiven(project, storeRoot: store))
+        #expect(!ProjectShare.couldBeGiven("/", storeRoot: store))
+        #expect(!ProjectShare.couldBeGiven("/usr", storeRoot: store))
+        #expect(!ProjectShare.couldBeGiven("/usr/lib", storeRoot: store))
+        #expect(!ProjectShare.couldBeGiven("/private/tmp", storeRoot: store))
+        #expect(!ProjectShare.couldBeGiven(NSHomeDirectory(), storeRoot: store))
+        #expect(!ProjectShare.couldBeGiven(NSHomeDirectory() + "/Library", storeRoot: store))
+        // By another spelling of a refused folder, the answer is still the rule's.
+        #expect(!ProjectShare.couldBeGiven("/USR/lib", storeRoot: store))
+        #expect(!ProjectShare.couldBeGiven("/System/Volumes/Data" + NSHomeDirectory() + "/Library", storeRoot: store))
+        // Not there, not a folder, shut from above: no rule looked at it.
+        #expect(ProjectShare.couldBeGiven(project + "/missing", storeRoot: store))
+        try Data("x".utf8).write(to: URL(fileURLWithPath: project + "/file"))
+        #expect(ProjectShare.couldBeGiven(project + "/file", storeRoot: store))
+        try FileSystem.makeDirectory(project + "/sub", mode: 0o700)
+        #expect(chmod(project, 0o000) == 0)
+        if geteuid() != 0 {
+            #expect(ProjectShare.couldBeGiven(project + "/sub", storeRoot: store))
+        }
+        #expect(chmod(project, 0o700) == 0)
+        // A name that leads to a refused folder is not that folder: the rule's answer is about
+        // where it leads.
+        try FileManager.default.createSymbolicLink(atPath: project + "/system", withDestinationPath: "/usr/lib")
+        #expect(ProjectShare.couldBeGiven(project + "/system", storeRoot: store))
+        try FileManager.default.createSymbolicLink(atPath: project + "/disk", withDestinationPath: "/")
+        #expect(ProjectShare.couldBeGiven(project + "/disk", storeRoot: store))
+    }
+
+    /// Each reason for not taking a refusal as the rule's word on the folder, by itself: the
+    /// real rules answer too fast for a test to change a path at a chosen moment.
+    @Test func aRefusalCountsOnlyWhenNothingMovedMeanwhile() throws {
+        let scratch = try Scratch()
+        let store = scratch.root.appendingPathComponent("store")
+        let sub = scratch.project.path + "/sub"
+        let kept = scratch.project.path + "/kept"
+        try FileSystem.makeDirectory(sub, mode: 0o700)
+        try FileSystem.makeDirectory(kept, mode: 0o700)
+        let rule = "a rule"
+        #expect(!ProjectShare.couldBeGiven(sub, storeRoot: store, rules: { throw AgentVMError.unsuitableProject(path: $0, reason: rule) }))
+        // No rule was asked, another folder was refused, or something else failed.
+        for reason in SessionStore.lookupFailureReasons {
+            #expect(ProjectShare.couldBeGiven(sub, storeRoot: store, rules: { throw AgentVMError.unsuitableProject(path: $0, reason: reason) }), "\(reason)")
+        }
+        #expect(ProjectShare.couldBeGiven(sub, storeRoot: store, rules: { _ in throw AgentVMError.unsuitableProject(path: "/usr/lib", reason: rule) }))
+        #expect(ProjectShare.couldBeGiven(sub, storeRoot: store, rules: { throw AgentVMError.system(operation: "stat \($0)", code: ENOENT) }))
+        // Away and back while the rules look: every time, and only the first time.
+        var looks = 0
+        let everyTime = ProjectShare.couldBeGiven(sub, storeRoot: store, rules: {
+            looks += 1
+            try FileSystem.swapEntries(sub, kept)
+            try FileSystem.swapEntries(sub, kept)
+            throw AgentVMError.unsuitableProject(path: $0, reason: rule)
+        })
+        #expect(everyTime && looks == 3)
+        looks = 0
+        let once = ProjectShare.couldBeGiven(sub, storeRoot: store, rules: {
+            looks += 1
+            if looks == 1 {
+                try FileSystem.swapEntries(sub, kept)
+                try FileSystem.swapEntries(sub, kept)
+            }
+            throw AgentVMError.unsuitableProject(path: $0, reason: rule)
+        })
+        #expect(!once && looks > 1)
+    }
+
+    /// What tells that nothing on a path was renamed, replaced or shut between two looks.
+    @Test func theFoldersOfAPathChangeWhenOneIsMovedOrShut() throws {
+        let scratch = try Scratch()
+        let project = scratch.project.path
+        try FileSystem.makeDirectory(project + "/sub", mode: 0o700)
+        try FileSystem.makeDirectory(project + "/sub/deep", mode: 0o700)
+        let first = try #require(ProjectShare.foldersOnPath(project + "/sub/deep"))
+        #expect(first.count == project.split(separator: "/").count + 3)
+        // From the scratch folder down: other tests make their folders in /private/tmp meanwhile.
+        #expect(ProjectShare.foldersOnPath(project + "/sub/deep")?.suffix(4) == first.suffix(4))
+        // Moved away and back: the same folder under the same name, and still not the same.
+        #expect(rename(project + "/sub", project + "/kept") == 0 && rename(project + "/kept", project + "/sub") == 0)
+        let moved = try #require(ProjectShare.foldersOnPath(project + "/sub/deep"))
+        #expect(moved[moved.count - 2] != first[first.count - 2])
+        #expect(chmod(project + "/sub", 0o000) == 0 && chmod(project + "/sub", 0o700) == 0)
+        let shut = try #require(ProjectShare.foldersOnPath(project + "/sub/deep"))
+        #expect(shut[shut.count - 2] != moved[moved.count - 2])
+        // A link on the way, a file at the end, nothing there: no answer.
+        try FileManager.default.createSymbolicLink(atPath: project + "/via", withDestinationPath: project + "/sub")
+        #expect(ProjectShare.foldersOnPath(project + "/via/deep") == nil)
+        #expect(ProjectShare.foldersOnPath(project + "/via") == nil)
+        try Data("x".utf8).write(to: URL(fileURLWithPath: project + "/file"))
+        #expect(ProjectShare.foldersOnPath(project + "/file") == nil)
+        #expect(ProjectShare.foldersOnPath(project + "/missing") == nil)
+        #expect(ProjectShare.foldersOnPath("/")?.count == 1)
+    }
+
+    /// A box that keeps changing what is above its link while the path is checked gets
+    /// nothing: neither by shutting a folder above the link, nor by putting a link to a
+    /// folder that cannot be shared in the place of the folder its link is in (made there, or
+    /// exchanged with it and left for a moment, long enough for the rules to finish on it).
+    @Test(arguments: ["shut", "swap", "exchange"])
+    func aLinkIsRefusedWhateverABoxDoesAboveIt(way: String) throws {
+        let scratch = try Scratch()
+        let store = scratch.root.appendingPathComponent("store")
+        let other = scratch.root.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let project = scratch.project.path
+        try FileSystem.makeDirectory(project + "/sub", mode: 0o700)
+        try FileManager.default.createSymbolicLink(atPath: project + "/sub/link", withDestinationPath: other.path)
+        try FileManager.default.createSymbolicLink(atPath: project + "/system", withDestinationPath: "/usr/lib")
+        let stop = Atomic<Bool>(false)
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            while !stop.load(ordering: .relaxed) {
+                if way == "shut" {
+                    chmod(project, 0o000)
+                    chmod(project, 0o700)
+                } else if way == "exchange" {
+                    for _ in 0..<2 {
+                        renamex_np(project + "/sub", project + "/system", UInt32(RENAME_SWAP))
+                        usleep(UInt32.random(in: 0...60))
+                    }
+                } else {
+                    rename(project + "/sub", project + "/kept")
+                    symlink("/usr/lib", project + "/sub")
+                    unlink(project + "/sub")
+                    rename(project + "/kept", project + "/sub")
+                }
+            }
+            done.signal()
+        }
+        var given = 0
+        // An exchange gets through often without the look at the folders: fewer tries tell.
+        let tries = way == "exchange" ? 500 : 2000
+        for _ in 0..<tries {
+            if (try? ProjectShare.validated(project + "/sub/link", storeRoot: store)) != nil {
+                given += 1
+            }
+        }
+        stop.store(true, ordering: .relaxed)
+        done.wait()
+        chmod(project, 0o700)
+        #expect(given == 0, "given \(given) times of \(tries)")
+    }
+
     /// Where the walk ends is what realpath says, for paths through links nobody in a box can
     /// make and names written in another case.
     @Test func theWalkEndsWhereRealpathDoes() throws {
